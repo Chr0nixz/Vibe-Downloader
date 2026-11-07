@@ -69,6 +69,9 @@ pub async fn show_tray_menu_at(
         .shadow(false)
         .always_on_top(true)
         .skip_taskbar(true)
+        // macOS: follow the user across Spaces instead of switching back to
+        // the Space where the window was first created.
+        .visible_on_all_workspaces(cfg!(target_os = "macos"))
         .visible(false)
         .focused(true)
         .build()
@@ -121,6 +124,8 @@ fn show_floating_status_window_for_app(app: &AppHandle) -> Result<(), String> {
         .shadow(false)
         .always_on_top(true)
         .skip_taskbar(true)
+        // macOS: keep the status bubble on every Space, like a menu-bar extra.
+        .visible_on_all_workspaces(cfg!(target_os = "macos"))
         .visible(false)
         .focused(false)
         .build()

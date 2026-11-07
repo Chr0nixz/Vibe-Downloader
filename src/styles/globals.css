@@ -11,6 +11,18 @@
     "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Source Han Sans SC", "Source Han Sans CN", "Hiragino Kaku Gothic ProN", "Hiragino Sans", "Yu Gothic UI", "Yu Gothic", "MS PGothic", sans-serif;
 }
 
+/* macOS: lead with the system font. Office for Mac and other apps install
+   Segoe UI and Microsoft YaHei, which would otherwise win over SF Pro and
+   PingFang. Grayscale smoothing matches native AppKit text on the dark
+   surfaces instead of WebKit's heavier default stem darkening. */
+:root[data-platform="macos"] {
+  --vibe-font-sans:
+    -apple-system, BlinkMacSystemFont, system-ui, "PingFang SC", "Hiragino Sans GB", "Hiragino Kaku Gothic ProN",
+    "Hiragino Sans", "Apple SD Gothic Neo", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
 /* `md` is the phone/desktop split (NARROW_MAX_WIDTH in use-shell-layout.ts):
    a snapped desktop window at 600–760px has a mouse and keeps the dense
    desktop list. `sm` moves down with it so the scale stays sm < md < lg. */

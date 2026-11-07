@@ -398,48 +398,84 @@ unsafe fn hicon_to_png(icon: windows::Win32::UI::WindowsAndMessaging::HICON) -> 
 
 // ── macOS: NSWorkspace.iconForFileType ─────────────────────────────────────
 
+/// Pixel edge of the rendered macOS file icon. The task list shows icons at
+/// up to 44 CSS px, i.e. 88 device px on a Retina display.
+#[cfg(target_os = "macos")]
+const MACOS_FILE_ICON_PIXELS: f64 = 96.0;
+
 /// macOS implementation: `[NSWorkspace.sharedWorkspace iconForFileType:]`
-/// returns the system-associated icon for a UTI or extension. We convert
-/// the resulting `NSImage` → TIFF → `NSBitmapImageRep` → PNG.
+/// returns the system-associated icon for an extension. The icon is rendered
+/// once at [`MACOS_FILE_ICON_PIXELS`] and encoded as PNG.
+///
+/// Encoding `NSImage.TIFFRepresentation` instead (the previous approach)
+/// picked the first bitmap of the icon family, which is the 1024 px one: a
+/// 64-263 KB PNG per extension (about 4 MB once decoded by the webview), sent
+/// over IPC and cached by the frontend for an icon drawn at 32 px.
 #[cfg(target_os = "macos")]
 fn extract_icon_macos(ext: &str) -> Option<String> {
-    use objc2::rc::Retained;
+    let png = render_file_icon_png_macos(ext, MACOS_FILE_ICON_PIXELS)?;
+    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, png);
+    Some(format!("data:image/png;base64,{b64}"))
+}
+
+#[cfg(target_os = "macos")]
+fn render_file_icon_png_macos(ext: &str, pixels: f64) -> Option<Vec<u8>> {
     use objc2::runtime::AnyObject;
-    use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSImage, NSWorkspace};
-    use objc2_foundation::{NSDictionary, NSString};
+    use objc2::AnyThread;
+    use objc2_app_kit::{
+        NSBitmapImageFileType, NSBitmapImageRep, NSDeviceRGBColorSpace, NSGraphicsContext,
+        NSImageInterpolation, NSWorkspace,
+    };
+    use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize, NSString};
 
-    unsafe {
-        // NSWorkspace.sharedWorkspace
-        let workspace = NSWorkspace::sharedWorkspace();
+    let workspace = NSWorkspace::sharedWorkspace();
+    // Deprecated in favor of iconForContentType:, which needs UTType from
+    // objc2-uniform-type-identifiers; this accepts a bare extension.
+    #[allow(deprecated)]
+    let image = workspace.iconForFileType(&NSString::from_str(ext));
 
-        // iconForFileType: takes an extension or UTI string.
-        // Deprecated in favor of iconForContentType:, but the replacement
-        // requires UTType from objc2-uniform-type-identifiers. The legacy
-        // method accepts a bare extension string, which is what we need.
-        let ext_ns = NSString::from_str(ext);
-        #[allow(deprecated)]
-        let image: Retained<NSImage> = workspace.iconForFileType(&ext_ns);
+    // Draw into a bitmap of exactly `pixels` x `pixels`. Asking the image
+    // for a CGImage of a proposed size is not enough: AppKit then returns the
+    // nearest representation of the icon family (e.g. 256 px) unscaled.
+    let edge = pixels as isize;
+    // SAFETY: null planes make AppKit allocate the buffer; the remaining
+    // arguments describe meshed 8-bit RGBA, which AppKit supports.
+    let bitmap = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            std::ptr::null_mut(),
+            edge,
+            edge,
+            8,
+            4,
+            true,
+            false,
+            NSDeviceRGBColorSpace,
+            0,
+            0,
+        )
+    }?;
+    let context = NSGraphicsContext::graphicsContextWithBitmapImageRep(&bitmap)?;
+    // The current graphics context is per thread; saving and restoring the
+    // state leaves this worker thread exactly as it was found.
+    NSGraphicsContext::saveGraphicsState_class();
+    NSGraphicsContext::setCurrentContext(Some(&context));
+    context.setImageInterpolation(NSImageInterpolation::High);
+    image.drawInRect(NSRect::new(
+        NSPoint::new(0.0, 0.0),
+        NSSize::new(pixels, pixels),
+    ));
+    context.flushGraphics();
+    NSGraphicsContext::restoreGraphicsState_class();
 
-        // NSImage → TIFF data
-        let tiff_data = image.TIFFRepresentation()?;
-
-        // TIFF → NSBitmapImageRep
-        let bitmap_rep = NSBitmapImageRep::imageRepWithData(&tiff_data)?;
-
-        // NSBitmapImageRep → PNG data. The properties dict can be empty —
-        // NSBitmapImageRepPropertyKey is a type alias for NSString, so we
-        // use NSString as the key type.
-        let empty_props = NSDictionary::<NSString, AnyObject>::new();
-        let png_data = bitmap_rep
-            .representationUsingType_properties(NSBitmapImageFileType::PNG, &empty_props)?;
-
-        // NSData → bytes → base64. as_bytes_unchecked is the correct way to
-        // access NSData bytes in objc2-foundation 0.3.x — the older bytes()
-        // method returning a raw pointer was removed.
-        let bytes = png_data.as_bytes_unchecked();
-        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes);
-        Some(format!("data:image/png;base64,{b64}"))
-    }
+    // NSBitmapImageRepPropertyKey is an NSString alias; no properties needed.
+    let properties = NSDictionary::<NSString, AnyObject>::new();
+    // SAFETY: the empty dictionary trivially has the expected key/value types.
+    let png = unsafe {
+        bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &properties)
+    }?;
+    // SAFETY: `png` is an immutable NSData that outlives the borrowed slice.
+    Some(unsafe { png.as_bytes_unchecked() }.to_vec())
 }
 
 // ── Linux: freedesktop icon theme ──────────────────────────────────────────
@@ -533,4 +569,36 @@ fn mime_for_ext(ext: &str) -> Option<&'static str> {
         "xls" | "xlsx" | "csv" => "application/vnd.ms-excel",
         _ => return None,
     })
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_file_icon_tests {
+    use super::*;
+
+    fn png_dimensions(png: &[u8]) -> (u32, u32) {
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "not a PNG");
+        let width = u32::from_be_bytes(png[16..20].try_into().unwrap());
+        let height = u32::from_be_bytes(png[20..24].try_into().unwrap());
+        (width, height)
+    }
+
+    #[test]
+    fn file_icon_is_rendered_at_the_requested_pixel_size() {
+        for ext in ["pdf", "zip", "mp4", "definitely-unknown-ext"] {
+            let png = render_file_icon_png_macos(ext, MACOS_FILE_ICON_PIXELS)
+                .unwrap_or_else(|| panic!("no icon for .{ext}"));
+            assert_eq!(png_dimensions(&png), (96, 96), ".{ext}");
+            assert!(
+                png.len() < 64 * 1024,
+                ".{ext} icon is {} bytes; expected a small fixed-size PNG",
+                png.len()
+            );
+        }
+    }
+
+    #[test]
+    fn data_url_is_png() {
+        let url = extract_icon_macos("txt").expect("txt icon");
+        assert!(url.starts_with("data:image/png;base64,"));
+    }
 }

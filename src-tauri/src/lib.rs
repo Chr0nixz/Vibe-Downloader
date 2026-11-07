@@ -735,6 +735,8 @@ pub fn run() {
             if window.label() == TRAY_MENU_WINDOW_LABEL {
                 if let WindowEvent::Focused(false) = event {
                     let _ = window.hide();
+                    #[cfg(target_os = "macos")]
+                    mark_tray_menu_dismissed();
                 }
                 return;
             }
@@ -873,6 +875,12 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
     app.run(|app_handle, event| {
+        // macOS: clicking the Dock icon after "close to tray" only hid the
+        // main window, so the app would otherwise look unresponsive.
+        #[cfg(target_os = "macos")]
+        if let RunEvent::Reopen { .. } = &event {
+            reopen_main_window(app_handle);
+        }
         if matches!(&event, RunEvent::Resumed) {
             if let Some(state) = app_handle.try_state::<AppState>() {
                 state.scheduler.notify_speed_policy_changed();
@@ -1264,6 +1272,21 @@ pub(crate) fn focus_main_window(app: &tauri::AppHandle) {
     }
 }
 
+/// Bring back a hidden or minimized main window when the Dock icon is
+/// clicked. A visible floating status window makes AppKit report visible
+/// windows, so check the main window itself rather than `has_visible_windows`.
+#[cfg(target_os = "macos")]
+fn reopen_main_window(app: &tauri::AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let hidden = !window.is_visible().unwrap_or(true);
+    let minimized = window.is_minimized().unwrap_or(false);
+    if hidden || minimized {
+        focus_main_window(app);
+    }
+}
+
 pub(crate) async fn open_downloads_dir(app: &tauri::AppHandle) {
     let default_dir = match commands::settings::default_download_dir(app) {
         Ok(path) => path,
@@ -1300,17 +1323,37 @@ pub(crate) async fn open_downloads_dir(app: &tauri::AppHandle) {
 }
 
 fn create_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
-    let mut builder = TrayIconBuilder::with_id("main-tray")
+    let builder = TrayIconBuilder::with_id("main-tray")
         .tooltip("Vibe Downloader")
         .show_menu_on_left_click(false)
         .on_tray_icon_event(|tray, event| match event {
+            // macOS status items open their menu on a left or right press,
+            // directly below the icon in the top menu bar.
+            #[cfg(target_os = "macos")]
+            TrayIconEvent::Click {
+                rect, button_state, ..
+            } if button_state == MouseButtonState::Down => {
+                if tray_menu_click_closes(tray.app_handle()) {
+                    return;
+                }
+                let anchor = TrayMenuAnchor::StatusItem {
+                    position: rect.position.to_physical(1.0),
+                    size: rect.size.to_physical(1.0),
+                };
+                if let Err(error) = show_tray_menu_window(tray.app_handle(), anchor) {
+                    tracing::warn!(error = %error, "failed to show custom tray menu");
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
             TrayIconEvent::Click {
                 position,
                 button,
                 button_state,
                 ..
             } if button == MouseButton::Right && button_state == MouseButtonState::Down => {
-                if let Err(error) = show_tray_menu_window(tray.app_handle(), position) {
+                if let Err(error) =
+                    show_tray_menu_window(tray.app_handle(), TrayMenuAnchor::Cursor(position))
+                {
                     tracing::warn!(error = %error, "failed to show custom tray menu");
                 }
             }
@@ -1325,18 +1368,87 @@ fn create_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
             }
             _ => {}
         });
-    if let Some(icon) = app.default_window_icon() {
-        builder = builder.icon(icon.clone());
-    }
+    // The colored app icon turns into an unreadable blob in the macOS menu
+    // bar. A template image is a black + alpha glyph that AppKit tints for the
+    // light/dark menu bar and the pressed state.
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .icon(tauri::include_image!("icons/tray-template.png"))
+        .icon_as_template(true);
+    #[cfg(not(target_os = "macos"))]
+    let builder = match app.default_window_icon() {
+        Some(icon) => builder.icon(icon.clone()),
+        None => builder,
+    };
     builder.build(app)?;
     Ok(())
 }
 
-fn show_tray_menu_window(
-    app: &tauri::AppHandle,
-    cursor: PhysicalPosition<f64>,
-) -> tauri::Result<()> {
-    let position = tray_menu_position(app, cursor);
+/// When the custom tray menu was last hidden because it lost focus.
+#[cfg(target_os = "macos")]
+static TRAY_MENU_DISMISSED_AT: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
+
+/// A click on the status item may itself be what took focus from the open
+/// tray menu; this window treats that click as "close", not "reopen".
+#[cfg(target_os = "macos")]
+const TRAY_MENU_REOPEN_GUARD: std::time::Duration = std::time::Duration::from_millis(300);
+
+#[cfg(target_os = "macos")]
+fn mark_tray_menu_dismissed() {
+    if let Ok(mut dismissed_at) = TRAY_MENU_DISMISSED_AT.lock() {
+        *dismissed_at = Some(std::time::Instant::now());
+    }
+}
+
+/// macOS status items toggle their menu. Returns `true` when this click
+/// closes the custom menu (it was open, or it was dismissed by this same
+/// click a moment ago) and must therefore not reopen it.
+#[cfg(target_os = "macos")]
+fn tray_menu_click_closes(app: &tauri::AppHandle) -> bool {
+    if let Some(window) = app.get_webview_window(TRAY_MENU_WINDOW_LABEL) {
+        if window.is_visible().unwrap_or(false) {
+            let _ = window.hide();
+            return true;
+        }
+    }
+    TRAY_MENU_DISMISSED_AT
+        .lock()
+        .ok()
+        .and_then(|dismissed_at| *dismissed_at)
+        .is_some_and(|at| at.elapsed() < TRAY_MENU_REOPEN_GUARD)
+}
+
+/// Where the custom tray menu window is anchored.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TrayMenuAnchor {
+    /// Windows/Linux: the taskbar is usually at the bottom, so the menu opens
+    /// above and to the left of the cursor.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    Cursor(PhysicalPosition<f64>),
+    /// macOS: status items live in the top menu bar, so the menu opens below
+    /// the icon and left-aligned with it, like a native status-item menu.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    StatusItem {
+        position: PhysicalPosition<f64>,
+        size: tauri::PhysicalSize<f64>,
+    },
+}
+
+impl TrayMenuAnchor {
+    fn point(self) -> PhysicalPosition<f64> {
+        match self {
+            Self::Cursor(position) => position,
+            Self::StatusItem { position, size } => PhysicalPosition::new(
+                position.x + size.width / 2.0,
+                position.y + size.height / 2.0,
+            ),
+        }
+    }
+}
+
+fn show_tray_menu_window(app: &tauri::AppHandle, anchor: TrayMenuAnchor) -> tauri::Result<()> {
+    let position = tray_menu_position(app, anchor);
     let window = if let Some(window) = app.get_webview_window(TRAY_MENU_WINDOW_LABEL) {
         window
     } else {
@@ -1355,6 +1467,9 @@ fn show_tray_menu_window(
         .shadow(false)
         .always_on_top(true)
         .skip_taskbar(true)
+        // macOS: a window belongs to the Space it was created on, so showing
+        // it later would yank the user back to that Space.
+        .visible_on_all_workspaces(cfg!(target_os = "macos"))
         .visible(false)
         .focused(true)
         .build()?
@@ -1366,21 +1481,20 @@ fn show_tray_menu_window(
     Ok(())
 }
 
-fn tray_menu_position(
-    app: &tauri::AppHandle,
-    cursor: PhysicalPosition<f64>,
-) -> PhysicalPosition<i32> {
+fn tray_menu_position(app: &tauri::AppHandle, anchor: TrayMenuAnchor) -> PhysicalPosition<i32> {
+    let point = anchor.point();
+    // Match against the full monitor bounds: the taskbar (Windows) and the
+    // menu bar (macOS) that host the tray icon lie outside the work area.
     let monitor = app
         .available_monitors()
         .ok()
         .and_then(|monitors| {
             monitors.into_iter().find(|monitor| {
-                let area = monitor.work_area();
-                let left = area.position.x as f64;
-                let top = area.position.y as f64;
-                let right = left + area.size.width as f64;
-                let bottom = top + area.size.height as f64;
-                cursor.x >= left && cursor.x <= right && cursor.y >= top && cursor.y <= bottom
+                let left = monitor.position().x as f64;
+                let top = monitor.position().y as f64;
+                let right = left + monitor.size().width as f64;
+                let bottom = top + monitor.size().height as f64;
+                point.x >= left && point.x <= right && point.y >= top && point.y <= bottom
             })
         })
         .or_else(|| app.primary_monitor().ok().flatten());
@@ -1407,20 +1521,50 @@ fn tray_menu_position(
         })
         .unwrap_or((margin, margin, f64::MAX / 4.0, f64::MAX / 4.0));
 
-    let mut x = cursor.x - menu_width + offset;
-    let mut y = cursor.y - menu_height - offset;
-
-    if y < top {
-        y = cursor.y + offset;
-    }
-    if x < left {
-        x = cursor.x - offset;
-    }
-
-    x = x.clamp(left, (right - menu_width).max(left));
-    y = y.clamp(top, (bottom - menu_height).max(top));
-
+    let (x, y) = place_tray_menu(
+        anchor,
+        (menu_width, menu_height),
+        (left, top, right, bottom),
+        offset,
+        scale_factor,
+    );
     PhysicalPosition::new(x.round() as i32, y.round() as i32)
+}
+
+/// Pure placement math for the custom tray menu, in physical pixels.
+/// `bounds` is the monitor work area already shrunk by the screen margin.
+fn place_tray_menu(
+    anchor: TrayMenuAnchor,
+    (menu_width, menu_height): (f64, f64),
+    (left, top, right, bottom): (f64, f64, f64, f64),
+    offset: f64,
+    scale_factor: f64,
+) -> (f64, f64) {
+    match anchor {
+        TrayMenuAnchor::Cursor(cursor) => {
+            let mut x = cursor.x - menu_width + offset;
+            let mut y = cursor.y - menu_height - offset;
+            if y < top {
+                y = cursor.y + offset;
+            }
+            if x < left {
+                x = cursor.x - offset;
+            }
+            (
+                x.clamp(left, (right - menu_width).max(left)),
+                y.clamp(top, (bottom - menu_height).max(top)),
+            )
+        }
+        TrayMenuAnchor::StatusItem { position, size } => {
+            // Native status menus hang just below the menu bar. The work-area
+            // top already sits under the menu bar, so only clamp sideways and
+            // keep the vertical gap small instead of applying the full margin.
+            let gap = 4.0 * scale_factor;
+            let x = position.x.clamp(left, (right - menu_width).max(left));
+            let y = (position.y + size.height + gap).min((bottom - menu_height).max(top));
+            (x, y)
+        }
+    }
 }
 
 fn browser_handoff_files_from_args(args: Vec<String>) -> Vec<std::path::PathBuf> {
@@ -1434,4 +1578,46 @@ fn browser_handoff_files_from_args(args: Vec<String>) -> Vec<std::path::PathBuf>
         }
     }
     files
+}
+
+#[cfg(test)]
+mod tray_menu_placement_tests {
+    use super::{place_tray_menu, TrayMenuAnchor};
+    use tauri::{PhysicalPosition, PhysicalSize};
+
+    const MENU: (f64, f64) = (464.0, 520.0);
+    // 1512x982pt Retina screen (2x) with a 37pt menu bar, minus a 20px margin.
+    const BOUNDS: (f64, f64, f64, f64) = (20.0, 94.0, 3004.0, 1944.0);
+
+    #[test]
+    fn status_item_menu_opens_below_icon_left_aligned() {
+        let anchor = TrayMenuAnchor::StatusItem {
+            position: PhysicalPosition::new(2200.0, 0.0),
+            size: PhysicalSize::new(48.0, 74.0),
+        };
+        let (x, y) = place_tray_menu(anchor, MENU, BOUNDS, 16.0, 2.0);
+        assert_eq!(x, 2200.0);
+        assert_eq!(
+            y, 82.0,
+            "menu hangs 4pt below the menu bar, not a full margin"
+        );
+    }
+
+    #[test]
+    fn status_item_menu_near_right_edge_stays_on_screen() {
+        let anchor = TrayMenuAnchor::StatusItem {
+            position: PhysicalPosition::new(2980.0, 0.0),
+            size: PhysicalSize::new(48.0, 74.0),
+        };
+        let (x, _) = place_tray_menu(anchor, MENU, BOUNDS, 16.0, 2.0);
+        assert_eq!(x, BOUNDS.2 - MENU.0);
+    }
+
+    #[test]
+    fn cursor_menu_opens_above_left_of_taskbar_cursor() {
+        let anchor = TrayMenuAnchor::Cursor(PhysicalPosition::new(1800.0, 2100.0));
+        let (x, y) = place_tray_menu(anchor, MENU, BOUNDS, 16.0, 2.0);
+        assert_eq!(x, 1800.0 - MENU.0 + 16.0);
+        assert_eq!(y, BOUNDS.3 - MENU.1);
+    }
 }

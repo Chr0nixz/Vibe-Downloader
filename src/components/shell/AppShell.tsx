@@ -49,6 +49,7 @@ import { isModalFocusActive } from "@/lib/modal-focus";
 import { getPlatform, type Platform, trafficLightsInsetPx } from "@/lib/platform";
 import { writeSettingsRecoveryReturn } from "@/lib/settings-recovery-return";
 import { formatBytes, sanitizeUrlForDisplay } from "@/lib/utils";
+import { subscribeWindowFullscreen } from "@/lib/window-controls";
 
 const log = createLogger("app-shell");
 
@@ -1202,10 +1203,32 @@ export function AppShell() {
     }
   }, []);
 
+  // macOS hides the traffic lights in fullscreen, so the title bar should not
+  // keep reserving their 78px.
+  const [windowFullscreen, setWindowFullscreen] = useState(false);
+  useEffect(() => {
+    if (platform !== "macos") return;
+    let unsubscribe: (() => void) | undefined;
+    let disposed = false;
+    subscribeWindowFullscreen((fullscreen) => {
+      if (!disposed) setWindowFullscreen(fullscreen);
+    })
+      .then((stop) => {
+        if (disposed) stop();
+        else unsubscribe = stop;
+      })
+      .catch((err) => log.warn("fullscreen tracking failed", err));
+    return () => {
+      disposed = true;
+      unsubscribe?.();
+    };
+  }, [platform]);
+
   useEffect(() => {
     document.documentElement.setAttribute("data-platform", platform);
-    document.documentElement.style.setProperty("--traffic-lights-inset", `${trafficLightsInsetPx(platform)}px`);
-  }, [platform]);
+    const inset = windowFullscreen ? 0 : trafficLightsInsetPx(platform);
+    document.documentElement.style.setProperty("--traffic-lights-inset", `${inset}px`);
+  }, [platform, windowFullscreen]);
 
   useTaskEvents();
 

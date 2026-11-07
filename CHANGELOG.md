@@ -10,10 +10,19 @@ All notable changes to this project are documented in this file. The format is b
 - Metalink parallel plan persistence with strict range validation; signature-safe DASH resume.
 - Task lifecycle hardening: stuck queued starts surface as visible failures, completion actions wait for hash verification, and restart quiesces the worker before deleting temp files.
 - Doc consistency gate第四项检查：叙述性引用（把已 Closed 的审计 ID 写成未完成）现在会在 `check:docs` 与 CI 中报错，并指出行号。
+- macOS: downloads hold an `NSProcessInfo` activity while any task is downloading or retrying, so App Nap no longer throttles a hidden window and idle sleep no longer suspends transfers; the display may still sleep.
+- macOS: monochrome template menu-bar icon; left or right click toggles the tray menu below the status item. Clicking the Dock icon restores a main window hidden to the tray.
+- macOS: the main window is created with the overlay title bar, a hidden native title and traffic lights centered in the 36 px bar; fullscreen drops the 78 px traffic-light inset. Minimum system version is macOS 11, and `Info.plist` declares the Apple Events usage needed by the Shut down completion action.
 
 ### Fixed
 
 - Security: keyring-failure safety, cross-volume backup, restore scrub, URL sanitization, and BT sessionless probe handling.
+- macOS: browser detection checked Linux XDG paths and never found an installed browser; it now checks app bundles and `~/Library/Application Support` profiles.
+- macOS: the Lock screen completion action no longer depends on the Accessibility permission (it synthesized Ctrl+Cmd+Q via System Events and silently failed without it).
+- macOS: moving files to the Trash uses `NSFileManager` instead of scripting Finder, so it needs no Automation permission and plays no sound.
+- macOS: file-type icons are rendered at 96 px. Each extension was previously encoded at 1024 x 1024 (64-263 KB of PNG, about 4 MB once decoded by the webview) to draw a 32 px icon; the cached data URL is now 4-12 KB.
+- macOS: the floating status window and tray menu join every Space instead of switching back to the Space where they were created.
+- Tests: on Node.js 25+ (Homebrew's default Node), Node's own `localStorage`/`sessionStorage` globals shadowed jsdom's and read as `undefined`, failing 16 frontend tests; the Vitest setup now points both back at the jsdom window.
 - FTP/SFTP: remote identity revalidated before a blind resume; cancellation drains workers before checkpointing.
 - HLS: external track playlists ordered by declared sequence; the finish signal wakes via `Notify` instead of polling the database.
 - DASH: printf-padded `$Number` templates are now substituted; manifest integer math hardened.

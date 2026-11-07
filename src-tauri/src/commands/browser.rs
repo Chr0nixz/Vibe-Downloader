@@ -1867,7 +1867,15 @@ fn browser_detected(app: &AppHandle, browser: BrowserKind) -> bool {
         candidates.iter().any(|path| Path::new(path).exists())
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        let home = app.path().home_dir().ok();
+        macos_browser_markers(browser)
+            .iter()
+            .any(|marker| macos_marker_exists(home.as_deref(), marker))
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         let home = app.path().home_dir().ok();
         let marker = match browser {
@@ -1881,6 +1889,54 @@ fn browser_detected(app: &AppHandle, browser: BrowserKind) -> bool {
             BrowserKind::Chromium => ".config/chromium",
         };
         home.is_some_and(|home| home.join(marker).exists())
+    }
+}
+
+/// Evidence that a browser is installed on macOS. Browsers live in app
+/// bundles, not in the XDG directories the Linux branch probes.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MacosBrowserMarker {
+    /// An app bundle in `/Applications` or `~/Applications`.
+    App(&'static str),
+    /// A profile directory under `~/Library/Application Support`; it still
+    /// identifies a browser installed outside the Applications folders.
+    Support(&'static str),
+}
+
+#[cfg(target_os = "macos")]
+fn macos_browser_markers(browser: BrowserKind) -> &'static [MacosBrowserMarker] {
+    use MacosBrowserMarker::{App, Support};
+    match browser {
+        BrowserKind::Chrome => &[App("Google Chrome.app"), Support("Google/Chrome")],
+        BrowserKind::Edge => &[App("Microsoft Edge.app"), Support("Microsoft Edge")],
+        BrowserKind::Firefox => &[
+            App("Firefox.app"),
+            App("Firefox Developer Edition.app"),
+            App("Firefox Nightly.app"),
+            Support("Firefox"),
+        ],
+        BrowserKind::Brave => &[
+            App("Brave Browser.app"),
+            Support("BraveSoftware/Brave-Browser"),
+        ],
+        BrowserKind::Opera => &[App("Opera.app"), Support("com.operasoftware.Opera")],
+        BrowserKind::Vivaldi => &[App("Vivaldi.app"), Support("Vivaldi")],
+        BrowserKind::Chromium => &[App("Chromium.app"), Support("Chromium")],
+        BrowserKind::Safari => &[App("Safari.app")],
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_marker_exists(home: Option<&Path>, marker: &MacosBrowserMarker) -> bool {
+    match marker {
+        MacosBrowserMarker::App(bundle) => {
+            Path::new("/Applications").join(bundle).exists()
+                || home.is_some_and(|home| home.join("Applications").join(bundle).exists())
+        }
+        MacosBrowserMarker::Support(dir) => {
+            home.is_some_and(|home| home.join("Library/Application Support").join(dir).exists())
+        }
     }
 }
 
@@ -2137,5 +2193,63 @@ mod tests {
         assert_eq!(normalize_browser_version("unknown"), None);
         assert_eq!(normalize_browser_version(""), None);
         assert_eq!(normalize_browser_version("v141.0"), None);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_browser_detection_tests {
+    use super::*;
+
+    #[test]
+    fn every_extension_browser_has_an_app_and_profile_marker() {
+        for browser in [
+            BrowserKind::Chrome,
+            BrowserKind::Edge,
+            BrowserKind::Firefox,
+            BrowserKind::Brave,
+            BrowserKind::Opera,
+            BrowserKind::Vivaldi,
+            BrowserKind::Chromium,
+        ] {
+            let markers = macos_browser_markers(browser);
+            assert!(
+                markers
+                    .iter()
+                    .any(|m| matches!(m, MacosBrowserMarker::App(name) if name.ends_with(".app"))),
+                "{browser:?} needs an app bundle marker"
+            );
+            assert!(
+                markers
+                    .iter()
+                    .any(|m| matches!(m, MacosBrowserMarker::Support(_))),
+                "{browser:?} needs a profile marker"
+            );
+        }
+    }
+
+    #[test]
+    fn markers_resolve_against_a_fake_home() {
+        let home =
+            std::env::temp_dir().join(format!("vibe-macos-browsers-{}", uuid::Uuid::new_v4()));
+        let profile = home.join("Library/Application Support/BraveSoftware/Brave-Browser");
+        std::fs::create_dir_all(&profile).expect("create fake profile");
+        let user_app = home.join("Applications/Vivaldi.app");
+        std::fs::create_dir_all(&user_app).expect("create fake app bundle");
+
+        let detected = |browser| {
+            macos_browser_markers(browser)
+                .iter()
+                .any(|marker| macos_marker_exists(Some(&home), marker))
+        };
+        assert!(detected(BrowserKind::Brave), "profile directory counts");
+        assert!(
+            detected(BrowserKind::Vivaldi),
+            "~/Applications bundle counts"
+        );
+        assert!(!macos_marker_exists(
+            Some(&home),
+            &MacosBrowserMarker::Support("Not/A/Real/Browser")
+        ));
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

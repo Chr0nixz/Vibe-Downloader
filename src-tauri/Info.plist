@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Merged by the Tauri bundler into the generated macOS Info.plist.
+  The "Shut down" completion action asks System Events to shut the Mac down.
+  Without a usage description, macOS silently denies the Apple event
+  (errAEEventNotPermitted) instead of asking the user for consent.
+-->
+<plist version="1.0">
+<dict>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>Vibe Downloader asks System Events to shut down your Mac only when you choose the "Shut down" completion action.</string>
+</dict>
+</plist>

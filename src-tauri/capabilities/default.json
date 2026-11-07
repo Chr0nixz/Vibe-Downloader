@@ -16,6 +16,7 @@
     "core:window:allow-current-monitor",
     "core:window:allow-scale-factor",
     "core:window:allow-inner-position",
+    "core:window:allow-is-fullscreen",
     "dialog:allow-open",
     "dialog:allow-save",
     "os:default",

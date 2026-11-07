@@ -114,6 +114,15 @@ HTTP Basic Auth（`FUN-01`）、HTTP 系逐任务代理（`FUN-02`）与 DASH/FT
 
 在完成三平台 candidate 升级演练前，不应把 updater 描述为已完成生产验证。详见 [发布指南](docs/RELEASE.md)。
 
+## macOS 说明
+
+- 最低系统版本为 macOS 11。主窗口使用 Overlay 标题栏，进入全屏后不再为红绿灯按钮预留空白。
+- 菜单栏图标是模板图，会随浅色或深色菜单栏着色。左键或右键单击都会在图标下方展开托盘菜单，再次单击会关闭菜单。关闭到托盘后，点击 Dock 图标会恢复主窗口。
+- 有任务处于下载或重试状态时，应用会持有 `NSProcessInfo` 活动断言，暂停 App Nap 并阻止空闲系统睡眠，但显示器仍可关闭。没有活动任务后会立即释放，可用 `pmset -g assertions` 查看。
+- 完成动作“关机”通过 System Events 执行，首次使用时会请求“自动化”权限。“锁屏”不再需要“辅助功能”权限。
+- 删除到废纸篓改用 `NSFileManager`，不再驱动 Finder，也不需要自动化权限。代价是 Finder 可能不提供“放回原处”。
+- 浏览器检测会查找 `/Applications`、`~/Applications` 中的应用包，以及 `~/Library/Application Support` 下的配置目录。
+
 ## 本地开发
 
 ### 环境要求

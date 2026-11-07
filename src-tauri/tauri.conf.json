@@ -20,6 +20,9 @@
         "minWidth": 480,
         "minHeight": 480,
         "decorations": true,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "trafficLightPosition": { "x": 14, "y": 20 },
         "visible": false
       }
     ],
@@ -31,6 +34,7 @@
     "active": true,
     "targets": "all",
     "createUpdaterArtifacts": true,
+    "category": "Utility",
     "resources": {
       "../browser/extension-core/": "browser/extension-core/"
     },
@@ -40,7 +44,10 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "macOS": {
+      "minimumSystemVersion": "11.0"
+    }
   },
   "plugins": {
     "updater": {

@@ -113,8 +113,10 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSString", "NSData", "NSDictionary", "NSObject"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSWorkspace", "NSImage", "NSImageRep", "NSBitmapImageRep"] }
+# NSProcessInfo: App Nap / idle-sleep activity while transfers run.
+# NSGraphics + NSGraphicsContext: fixed-size file icon rendering.
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSString", "NSData", "NSDictionary", "NSObject", "NSGeometry", "NSProcessInfo"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSWorkspace", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSGraphics", "NSGraphicsContext"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 freedesktop = { version = "0.0.3", default-features = false, features = ["icon"] }

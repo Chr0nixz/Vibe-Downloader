@@ -106,14 +106,12 @@ pub fn configure_main_window<R: Runtime>(window: &WebviewWindow<R>) -> Result<()
             .map_err(|e| format!("set_decorations: {e}"))?;
     }
 
+    // macOS: the overlay title bar, hidden native title and traffic-light
+    // position come from `tauri.conf.json`, so the window is created with
+    // them instead of flashing the standard title bar first. Re-applying the
+    // style at runtime would also reset the custom traffic-light inset.
     #[cfg(target_os = "macos")]
-    {
-        use tauri::TitleBarStyle;
-
-        window
-            .set_title_bar_style(TitleBarStyle::Overlay)
-            .map_err(|e| format!("set_title_bar_style: {e}"))?;
-    }
+    let _ = window;
 
     Ok(())
 }
@@ -128,6 +126,65 @@ pub fn traffic_lights_inset_px() -> u32 {
     {
         0
     }
+}
+
+/// macOS activity token held while transfers are active.
+#[cfg(target_os = "macos")]
+struct TransferActivity(
+    objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2::runtime::NSObjectProtocol>>,
+);
+
+// SAFETY: the token is an opaque object that is only handed back to
+// `-[NSProcessInfo endActivity:]`, which is documented as thread-safe.
+#[cfg(target_os = "macos")]
+unsafe impl Send for TransferActivity {}
+
+#[cfg(target_os = "macos")]
+static TRANSFER_ACTIVITY: std::sync::Mutex<Option<TransferActivity>> = std::sync::Mutex::new(None);
+
+/// Tell the OS whether downloads are running.
+///
+/// macOS: without an activity assertion, App Nap throttles a process whose
+/// windows are hidden or occluded — the normal state of a download manager
+/// that closed to the menu bar — by coalescing timers and lowering CPU and
+/// I/O priority, which stalls sockets and progress. The idle-sleep timer
+/// likewise suspends the Mac mid-transfer. `NSActivityUserInitiated`
+/// suspends both for as long as a transfer runs (browsers do the same for
+/// their downloads) while still letting the display sleep, and is dropped as
+/// soon as nothing is active. Other platforms: no-op.
+pub fn set_transfer_activity(active: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_foundation::{NSActivityOptions, NSProcessInfo, NSString};
+
+        let Ok(mut slot) = TRANSFER_ACTIVITY.lock() else {
+            return;
+        };
+        if active && slot.is_none() {
+            let reason = NSString::from_str("Downloading files");
+            let token = NSProcessInfo::processInfo()
+                .beginActivityWithOptions_reason(NSActivityOptions::UserInitiated, &reason);
+            *slot = Some(TransferActivity(token));
+            tracing::debug!("transfer activity began; App Nap and idle sleep suspended");
+        } else if !active {
+            if let Some(TransferActivity(token)) = slot.take() {
+                // SAFETY: `token` came from `beginActivityWithOptions_reason`.
+                unsafe { NSProcessInfo::processInfo().endActivity(&token) };
+                tracing::debug!("transfer activity ended");
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = active;
+}
+
+/// Whether [`set_transfer_activity`] currently holds an OS activity.
+#[cfg(target_os = "macos")]
+pub fn transfer_activity_held() -> bool {
+    TRANSFER_ACTIVITY
+        .lock()
+        .map(|slot| slot.is_some())
+        .unwrap_or(false)
 }
 
 /// Win32 `ShellExecuteW` returns an `HINSTANCE` that is actually an `INT_PTR`.
@@ -300,8 +357,14 @@ pub fn lock_screen_now() -> Result<(), String> {
             .status()
             .map_err(|e| format!("Failed to lock screen: {e}"))?
     } else if cfg!(target_os = "macos") {
-        Command::new("osascript")
-            .args(["-e", "tell application \"System Events\" to keystroke \"q\" using {command down, control down}"])
+        #[cfg(target_os = "macos")]
+        if macos_lock_session() {
+            return Ok(());
+        }
+        // Sleeping the display locks the session when the default "Require
+        // password ... immediately" Lock Screen setting is on.
+        Command::new("pmset")
+            .arg("displaysleepnow")
             .status()
             .map_err(|e| format!("Failed to lock screen: {e}"))?
     } else {
@@ -321,6 +384,58 @@ pub fn lock_screen_now() -> Result<(), String> {
     } else {
         Err("The operating system rejected the screen lock request.".to_string())
     }
+}
+
+#[cfg(target_os = "macos")]
+const MACOS_LOGIN_FRAMEWORK: &std::ffi::CStr =
+    c"/System/Library/PrivateFrameworks/login.framework/Versions/Current/login";
+#[cfg(target_os = "macos")]
+const MACOS_LOCK_SYMBOL: &std::ffi::CStr = c"SACLockScreenImmediate";
+
+/// Resolve the session-lock entry point behind the menu-bar "Lock Screen"
+/// command. The old approach synthesized a Ctrl+Cmd+Q keystroke through
+/// System Events, which silently fails unless the app holds the
+/// Accessibility permission. The framework is loaded lazily so a future
+/// macOS without it degrades to the display-sleep fallback.
+#[cfg(target_os = "macos")]
+fn macos_lock_symbol() -> Option<unsafe extern "C" fn() -> i32> {
+    // SAFETY: both strings are NUL-terminated constants. The handle is
+    // intentionally never closed: the symbol must stay valid after return.
+    unsafe {
+        let handle = libc::dlopen(
+            MACOS_LOGIN_FRAMEWORK.as_ptr(),
+            libc::RTLD_LAZY | libc::RTLD_LOCAL,
+        );
+        if handle.is_null() {
+            return None;
+        }
+        let symbol = libc::dlsym(handle, MACOS_LOCK_SYMBOL.as_ptr());
+        if symbol.is_null() {
+            return None;
+        }
+        Some(std::mem::transmute::<
+            *mut libc::c_void,
+            unsafe extern "C" fn() -> i32,
+        >(symbol))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_lock_session() -> bool {
+    let Some(lock) = macos_lock_symbol() else {
+        tracing::warn!("session lock entry point unavailable; falling back to display sleep");
+        return false;
+    };
+    // SAFETY: takes no arguments and only messages loginwindow.
+    let rc = unsafe { lock() };
+    if rc != 0 {
+        tracing::warn!(
+            rc,
+            "session lock returned an error; falling back to display sleep"
+        );
+        return false;
+    }
+    true
 }
 
 /// Characters that are dangerous when passed through a shell.
@@ -524,6 +639,26 @@ mod resolve_executable_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn transfer_activity_is_idempotent_and_released() {
+        set_transfer_activity(true);
+        set_transfer_activity(true);
+        assert!(transfer_activity_held());
+        set_transfer_activity(false);
+        assert!(!transfer_activity_held());
+        set_transfer_activity(false);
+        assert!(!transfer_activity_held());
+    }
+
+    /// Resolve the lock entry point without calling it: calling it would
+    /// lock the session of whoever runs the tests.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_lock_entry_point_resolves() {
+        assert!(macos_lock_symbol().is_some());
+    }
 
     #[test]
     fn win32_shell_execute_treats_only_values_above_32_as_success() {

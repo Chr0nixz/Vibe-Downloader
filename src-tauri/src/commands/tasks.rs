@@ -817,10 +817,21 @@ pub(crate) fn spawn_desktop_status_monitor(app: AppHandle) {
                 .quit_requested
                 .load(std::sync::atomic::Ordering::SeqCst)
             {
+                crate::platform::set_transfer_activity(false);
                 return;
             }
             match db::task_stats_snapshot(&state.pool).await {
-                Ok(snapshot) => emit_desktop_status(&app, &snapshot),
+                Ok(snapshot) => {
+                    // A failed snapshot keeps the previous activity state
+                    // instead of letting the OS nap mid-transfer.
+                    crate::platform::set_transfer_activity(
+                        snapshot
+                            .active
+                            .parse::<u32>()
+                            .is_ok_and(|active| active > 0),
+                    );
+                    emit_desktop_status(&app, &snapshot);
+                }
                 Err(error) => tracing::debug!(error = %error, "desktop status snapshot failed"),
             }
         }
@@ -1489,7 +1500,7 @@ pub(super) fn delete_path(path: &str, use_trash: bool) -> Result<(), String> {
     }
 
     if use_trash {
-        if let Err(error) = trash::delete(path_obj) {
+        if let Err(error) = trash_context().delete(path_obj) {
             // Return the error — do NOT fall through to permanent deletion.
             // Silent permanent deletion when the user expected trash is a
             // data-loss footgun (the user checks the recycle bin and finds nothing).
@@ -1514,6 +1525,22 @@ pub(super) fn delete_path(path: &str, use_trash: bool) -> Result<(), String> {
             Err(error) => Err(format!("Could not delete {path}: {error}")),
         }
     }
+}
+
+/// The trash crate's macOS default drives Finder through `osascript`: it is
+/// slow per file, plays the Finder sound, and needs the Automation permission
+/// for Finder, so a background delete could stall on a consent prompt or fail
+/// outright. `NSFileManager.trashItemAtURL` has none of those costs; the only
+/// loss is that Finder may not offer "Put Back" for the item.
+fn trash_context() -> trash::TrashContext {
+    #[allow(unused_mut)]
+    let mut context = trash::TrashContext::default();
+    #[cfg(target_os = "macos")]
+    {
+        use trash::macos::{DeleteMethod, TrashContextExtMacos};
+        context.set_delete_method(DeleteMethod::NsFileManager);
+    }
+    context
 }
 
 /// Delete a task's temporary file/folder. Always permanent (temp files
