@@ -121,8 +121,13 @@ export function sanitizeUrlForDisplay(value: string): string {
 }
 
 export function formatShortcut(shortcut: string, platform: Platform): string {
-  const mod = platform === "macos" ? "⌘" : "Ctrl";
-  return shortcut.replace(/mod\+/gi, `${mod}+`);
+  if (platform !== "macos") return shortcut.replace(/mod\+/gi, "Ctrl+");
+  // macOS writes modifiers as glyphs with no separator (⌘K, not ⌘+K), and the
+  // key a Mac laptop calls delete is ⌫.
+  return shortcut
+    .replace(/mod\+/gi, "⌘")
+    .replace(/shift\+/gi, "⇧")
+    .replace(/\bdel\b/gi, "⌫");
 }
 
 /** Shortcut hint for surfaces that are not handed the platform (context menus

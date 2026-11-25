@@ -99,6 +99,13 @@ const FILE_TYPE_KEYS = {
  * decision share a layout, search, and sort instead of living in two places. */
 const ISSUE_NAVS = new Set<NavFilter>(["issues", "attention", "failed"]);
 
+/** How long a pointer may rest on the list before rows are allowed to move
+ * again. The hold exists so a click lands on the row it was aimed at, and aiming
+ * means moving; a pointer parked over the list while the user watches progress
+ * would otherwise keep new and re-grouped rows out of view for as long as it sat
+ * there. */
+export const LIST_POINTER_HOLD_IDLE_MS = 2500;
+
 export const TaskList = memo(function TaskList({
   onToggleTransfer,
   onRetry,
@@ -181,6 +188,8 @@ export const TaskList = memo(function TaskList({
   const search = useTaskUIStore((s) => s.search);
   const rowDensity = useTaskUIStore((s) => s.rowDensity);
   const setRowDensity = useTaskUIStore((s) => s.setRowDensity);
+  const listPointerHold = useTaskUIStore((s) => s.listPointerHold);
+  const setListPointerHold = useTaskUIStore((s) => s.setListPointerHold);
   const compactRows = rowDensity === "compact";
   const selectedId = useTaskUIStore((s) => s.selectedId);
   const selectedIds = useTaskUIStore((s) => s.selectedIds);
@@ -209,6 +218,8 @@ export const TaskList = memo(function TaskList({
   const toolPanelOpen = useTaskUIStore((s) => s.toolPanelOpen);
   const setToolPanelOpen = useTaskUIStore((s) => s.setToolPanelOpen);
   const setTaskCursorPage = useTaskDataStore((s) => s.setTaskCursorPage);
+  const listOrderStale = useTaskDataStore((s) => s.listOrderStale);
+  const settleListOrder = useTaskDataStore((s) => s.settleListOrder);
   const loading = useTaskDataStore((s) => s.loading);
   const setLoading = useTaskDataStore((s) => s.setLoading);
   const error = useTaskDataStore((s) => s.error);
@@ -346,16 +357,50 @@ export const TaskList = memo(function TaskList({
     [search, filters, nav, selectTask, setError, setLoading, setTaskCursorPage, sortDirection, sortKey],
   );
 
+  const viewReloadToken = useTaskDataStore((s) => s.viewReloadToken);
+  const servedReloadTokenRef = useRef(viewReloadToken);
+
+  // A query the user just changed always loads, whatever the pointer is doing.
   useEffect(() => {
+    servedReloadTokenRef.current = useTaskDataStore.getState().viewReloadToken;
     void loadPage(null, false);
   }, [loadPage]);
 
-  const viewReloadToken = useTaskDataStore((s) => s.viewReloadToken);
   useEffect(() => {
     // ARC-08: membership/sort invalidation requests a replace reload through ARC-07.
-    if (viewReloadToken === 0) return;
+    // Background changes wait while the pointer is aiming at a row; this re-runs
+    // when the hold is released.
+    if (viewReloadToken === servedReloadTokenRef.current || listPointerHold) return;
+    servedReloadTokenRef.current = viewReloadToken;
     void loadPage(null, false);
-  }, [viewReloadToken, loadPage]);
+  }, [viewReloadToken, listPointerHold, loadPage]);
+
+  // The hold lasts while the pointer moves over the list and for a short rest
+  // after it stops (LIST_POINTER_HOLD_IDLE_MS). Every move re-arms it.
+  const holdIdleTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const releaseListPointerHold = useCallback(() => {
+    clearTimeout(holdIdleTimerRef.current);
+    setListPointerHold(false);
+  }, [setListPointerHold]);
+  const holdListForPointer = useCallback(() => {
+    clearTimeout(holdIdleTimerRef.current);
+    setListPointerHold(true);
+    holdIdleTimerRef.current = setTimeout(() => setListPointerHold(false), LIST_POINTER_HOLD_IDLE_MS);
+  }, [setListPointerHold]);
+
+  // The list can go away under a still pointer, which fires no pointerleave, and
+  // a pointer resting on a window the user switched away from is not about to click.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: nav changes intentionally drop the hold.
+  useEffect(() => {
+    releaseListPointerHold();
+  }, [nav, releaseListPointerHold]);
+  useEffect(() => {
+    window.addEventListener("blur", releaseListPointerHold);
+    return () => {
+      window.removeEventListener("blur", releaseListPointerHold);
+      releaseListPointerHold();
+    };
+  }, [releaseListPointerHold]);
 
   /* Keep latest infinite-scroll state in refs so the virtualizer's onChange
      callback always sees fresh values without needing them as deps. */
@@ -395,6 +440,29 @@ export const TaskList = memo(function TaskList({
   useEffect(() => {
     virtualizer.measure();
   }, [rowDensity, virtualizer]);
+
+  // Rows that changed status group move once the pointer hold is released. A keyboard
+  // user has no pointer to wait for, so the row they are on stays with them: it
+  // may have scrolled out of the virtual window and lost focus when it moved.
+  const followRowRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!listOrderStale || listPointerHold) return;
+    followRowRef.current = keyboardFocusedRowId();
+    settleListOrder();
+  }, [listOrderStale, listPointerHold, settleListOrder]);
+  useEffect(() => {
+    const taskId = followRowRef.current;
+    if (!taskId) return;
+    followRowRef.current = null;
+    const index = filtered.indexOf(taskId);
+    if (index < 0) return;
+    virtualizer.scrollToIndex(index, { align: "auto" });
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        document.getElementById(`task-row-${taskId}`)?.focus({ preventScroll: true });
+      });
+    });
+  }, [filtered, virtualizer]);
 
   // Only rows on screen ask for their byte ranges; see useRowSegments.
   const visibleTaskIds = virtualizer
@@ -939,12 +1007,12 @@ export const TaskList = memo(function TaskList({
                   setSort(key, direction);
                 }}
                 options={[
+                  ["status:asc", t("taskList.sortStatusAsc")],
                   ["updated_at:desc", t("taskList.sortUpdatedDesc")],
                   ["created_at:desc", t("taskList.sortCreatedDesc")],
                   ["file_size:desc", t("taskList.sortSizeDesc")],
                   ["progress:desc", t("taskList.sortProgressDesc")],
                   ["speed:desc", t("taskList.sortSpeedDesc")],
-                  ["status:asc", t("taskList.sortStatusAsc")],
                 ]}
               />
             </div>
@@ -1051,7 +1119,13 @@ export const TaskList = memo(function TaskList({
         onExport={selectedIds.length > 0 ? (format) => onBulkExport(selectedTasks(), format) : undefined}
         hasSelection={selectedIds.length > 0}
       >
-        <div ref={scrollContainerRef} className="min-h-0 flex-1 overflow-y-auto">
+        <div
+          ref={scrollContainerRef}
+          className="min-h-0 flex-1 overflow-y-auto"
+          onPointerEnter={holdListForPointer}
+          onPointerMove={holdListForPointer}
+          onPointerLeave={releaseListPointerHold}
+        >
           {loading && !initialLoadDoneRef.current ? (
             <TaskListLoadingSkeleton label={t("taskList.loading")} />
           ) : filtered.length === 0 ? (
@@ -1148,6 +1222,14 @@ export const TaskList = memo(function TaskList({
     </div>
   );
 });
+
+/** The task row the keyboard is on. A row or button the mouse just clicked does
+ * not count: that user's view should not jump after the row when it settles. */
+function keyboardFocusedRowId(): string | null {
+  const active = document.activeElement;
+  if (!active?.matches(":focus-visible")) return null;
+  return active.closest('[id^="task-row-"]')?.id.slice("task-row-".length) ?? null;
+}
 
 function TaskListLoadingSkeleton({ label }: { label: string }) {
   return (
@@ -1453,12 +1535,12 @@ function TaskListEmptyState({
         ) : null}
         {kind === "issues" || kind === "view" ? (
           <Button type="button" variant="outline" size="sm" onClick={onShowAll}>
-            {t("attentionCenter.viewAll")}
+            {t("taskList.viewAllTasks")}
           </Button>
         ) : null}
         {kind === "search" && allSearchMatches && allSearchMatches > 0 ? (
           <Button type="button" variant="outline" size="sm" onClick={onShowAll}>
-            {t("attentionCenter.viewAll")}
+            {t("taskList.viewAllTasks")}
           </Button>
         ) : null}
       </div>

@@ -33,12 +33,12 @@ interface CommandBarProps {
 }
 
 const SORT_OPTIONS = [
+  { value: "status:asc", labelKey: "taskList.sortStatusAsc" },
   { value: "updated_at:desc", labelKey: "taskList.sortUpdatedDesc" },
   { value: "created_at:desc", labelKey: "taskList.sortCreatedDesc" },
   { value: "file_size:desc", labelKey: "taskList.sortSizeDesc" },
   { value: "progress:desc", labelKey: "taskList.sortProgressDesc" },
   { value: "speed:desc", labelKey: "taskList.sortSpeedDesc" },
-  { value: "status:asc", labelKey: "taskList.sortStatusAsc" },
 ] as const satisfies ReadonlyArray<{ value: `${TaskSortKey}:${TaskSortDirection}`; labelKey: TranslationKey }>;
 
 const DENSITY_OPTIONS = [

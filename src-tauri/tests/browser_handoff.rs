@@ -3,11 +3,18 @@ use serial_test::serial;
 use std::fs;
 use std::path::PathBuf;
 use tauri_app_lib::commands::browser::{
+    accepted_handoff_headers, classify_browser_handoff, AcceptedHandoffHeaders, HandoffDecision,
+};
+use tauri_app_lib::commands::browser::{
     collect_pending_handoff_files, is_private_ip, is_private_or_reserved_url,
     merge_handoff_file_paths, read_handoff_file, replay_handoff_files_with,
     validate_handoff_file_path, FORWARDED_HEADER_ALLOWLIST,
 };
-use tauri_app_lib::models::BrowserHandoffInput;
+use tauri_app_lib::download::EngineRegistry;
+use tauri_app_lib::models::{
+    BrowserCaptureSettings, BrowserForwardHeadersMode, BrowserForwardedHeader, BrowserHandoffInput,
+    BrowserSiteRule, BrowserSiteRuleMode,
+};
 
 fn url(s: &str) -> Url {
     Url::parse(s).unwrap()
@@ -420,4 +427,154 @@ async fn arc14_replay_retains_file_on_create_error() {
 
     std::env::remove_var("VIBE_DOWNLOADER_HANDOFF_DIR");
     fs::remove_dir_all(&dir).ok();
+}
+
+fn handoff(url: &str) -> BrowserHandoffInput {
+    BrowserHandoffInput {
+        version: 1,
+        request_id: "req-g7".to_string(),
+        browser: tauri_app_lib::models::BrowserKind::Chrome,
+        action: "download_url".to_string(),
+        url: url.to_string(),
+        source: None,
+        browser_download_id: None,
+        page_url: None,
+        referrer: None,
+        user_agent: None,
+        suggested_file_name: None,
+        total_bytes: None,
+        mime: None,
+        headers_available: None,
+        header_consent_state: None,
+        forwarded_headers: None,
+    }
+}
+
+/// SEC-28: with intranet handoff enabled, the authorization branch used to
+/// run before any handoff check and treated a URL without a host as private,
+/// so these reached the new-download dialog. Every one must be rejected, and
+/// a well-formed private http(s) URL must still ask for authorization.
+#[tokio::test]
+async fn sec28_intranet_handoff_runs_every_handoff_check_first() {
+    let registry = EngineRegistry::new().expect("engine registry");
+    for url in [
+        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+        "file:///etc/passwd",
+        "ftp://192.168.1.10/a.bin",
+        "http://user:pass@192.168.1.10/a.bin",
+        "http://alice@10.0.0.5/a.bin",
+        "not a url",
+    ] {
+        let decision = classify_browser_handoff(&handoff(url), &registry, true).await;
+        assert!(
+            matches!(decision, HandoffDecision::Rejected(_)),
+            "{url}: {decision:?}"
+        );
+    }
+
+    let mut wrong_version = handoff("http://192.168.1.10/a.bin");
+    wrong_version.version = 2;
+    let mut wrong_action = handoff("http://192.168.1.10/a.bin");
+    wrong_action.action = "open_settings".to_string();
+    for input in [wrong_version, wrong_action] {
+        let decision = classify_browser_handoff(&input, &registry, true).await;
+        assert!(
+            matches!(decision, HandoffDecision::Rejected(_)),
+            "{decision:?}"
+        );
+    }
+
+    assert_eq!(
+        classify_browser_handoff(&handoff(" http://192.168.1.10/a.bin "), &registry, true).await,
+        HandoffDecision::AuthorizationRequired("http://192.168.1.10/a.bin".to_string())
+    );
+    assert!(matches!(
+        classify_browser_handoff(&handoff("http://192.168.1.10/a.bin"), &registry, false).await,
+        HandoffDecision::Rejected(_)
+    ));
+    // Public IP literal: no DNS lookup, so the result is deterministic.
+    assert_eq!(
+        classify_browser_handoff(&handoff("https://93.184.216.34/a.bin"), &registry, true).await,
+        HandoffDecision::Accepted("https://93.184.216.34/a.bin".to_string())
+    );
+}
+
+fn capture_settings(
+    experimental: bool,
+    mode: BrowserForwardHeadersMode,
+    site_rules: Vec<BrowserSiteRule>,
+) -> BrowserCaptureSettings {
+    BrowserCaptureSettings {
+        experimental_capture_enabled: experimental,
+        auto_intercept: false,
+        forward_headers: mode == BrowserForwardHeadersMode::Enabled,
+        forward_headers_mode: mode,
+        min_size_bytes: "0".to_string(),
+        file_extensions: Vec::new(),
+        site_rules,
+        allow_intranet_handoff: false,
+    }
+}
+
+fn site_rule(pattern: &str, forward_headers: Option<bool>) -> BrowserSiteRule {
+    BrowserSiteRule {
+        id: pattern.to_string(),
+        host_pattern: pattern.to_string(),
+        include_subdomains: true,
+        mode: BrowserSiteRuleMode::Auto,
+        min_size_bytes: None,
+        file_extensions: Vec::new(),
+        forward_headers,
+    }
+}
+
+/// SEC-27: a sender that declares `headerConsentState: "allowed"` must not
+/// get its Cookie accepted when the app's own settings do not forward
+/// headers for that host.
+#[test]
+fn sec27_app_settings_decide_whether_forwarded_headers_are_accepted() {
+    use BrowserForwardHeadersMode::{Ask, Disabled, Enabled};
+    let mut input = handoff("https://files.example.com/a.bin");
+    input.header_consent_state = Some("allowed".to_string());
+    input.forwarded_headers = Some(vec![BrowserForwardedHeader {
+        name: "Cookie".to_string(),
+        value: "session=secret".to_string(),
+    }]);
+    let cookie = vec![("cookie".to_string(), "session=secret".to_string())];
+
+    for settings in [
+        capture_settings(true, Disabled, Vec::new()),
+        capture_settings(true, Ask, Vec::new()),
+        capture_settings(true, Enabled, vec![site_rule("example.com", Some(false))]),
+    ] {
+        assert_eq!(
+            accepted_handoff_headers(&input, &settings),
+            AcceptedHandoffHeaders::default(),
+            "{settings:?}"
+        );
+    }
+
+    let enabled = accepted_handoff_headers(&input, &capture_settings(true, Enabled, Vec::new()));
+    assert_eq!(enabled.new_task, cookie);
+    assert_eq!(enabled.recovery, cookie);
+
+    // A site rule that allows forwarding wins over a disabled global mode,
+    // as in the extension's capture-policy.js.
+    let by_rule = accepted_handoff_headers(
+        &input,
+        &capture_settings(true, Disabled, vec![site_rule("*.example.com", Some(true))]),
+    );
+    assert_eq!(by_rule.new_task, cookie);
+    let other_host = accepted_handoff_headers(
+        &input,
+        &capture_settings(true, Disabled, vec![site_rule("example.org", Some(true))]),
+    );
+    assert_eq!(other_host, AcceptedHandoffHeaders::default());
+
+    // FUN-03: an explicit resend may refresh an auth-header task even while
+    // experimental capture is off, but only when forwarding is allowed.
+    let capture_off =
+        accepted_handoff_headers(&input, &capture_settings(false, Enabled, Vec::new()));
+    assert!(capture_off.new_task.is_empty());
+    assert_eq!(capture_off.recovery, cookie);
 }

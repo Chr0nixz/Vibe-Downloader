@@ -29,7 +29,7 @@ async fn full_migration_on_fresh_database() {
         .fetch_one(&pool)
         .await
         .expect("count migrations");
-    assert_eq!(count, 15, "expected exactly 15 migrations, got {count}");
+    assert_eq!(count, 16, "expected exactly 16 migrations, got {count}");
 
     pool.close().await;
 }
@@ -638,8 +638,8 @@ async fn migration_idempotent_on_reconnect() {
         .await
         .expect("count");
     assert_eq!(
-        count, 15,
-        "expected exactly 15 migrations on reconnect, got {count}"
+        count, 16,
+        "expected exactly 16 migrations on reconnect, got {count}"
     );
     pool2.close().await;
 

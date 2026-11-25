@@ -205,6 +205,7 @@ async fn probe_fails_on_authentication_failure() {
         stall_on_read: false,
         read_chunk_delay: None,
         deny_open: false,
+        stall_auth: false,
     })
     .await;
     let (_db, pool) = test_pool("probe-auth-fail").await;
@@ -483,6 +484,7 @@ async fn concurrent_read_failure_isolates_per_session() {
         stall_on_read: false,
         read_chunk_delay: None,
         deny_open: false,
+        stall_auth: false,
     })
     .await;
 
@@ -558,6 +560,7 @@ async fn sftp_stalled_read_is_detectable_via_idle_timeout() {
         stall_on_read: true,
         read_chunk_delay: None,
         deny_open: false,
+        stall_auth: false,
     })
     .await;
 
@@ -670,6 +673,7 @@ async fn arc56_retry_budget_resets_despite_persisted_retry_count() {
         stall_on_read: false,
         read_chunk_delay: None,
         deny_open: false,
+        stall_auth: false,
     })
     .await;
     let (_db, pool) = common::test_pool("sftp-arc56-budget").await;
@@ -810,6 +814,7 @@ async fn download_fails_on_permission_denied_open() {
     let server = start_sftp_server(SftpServerConfig {
         files,
         deny_open: true,
+        stall_auth: false,
         ..Default::default()
     })
     .await;
@@ -1482,4 +1487,42 @@ async fn arc42_sftp_resume_rejects_size_change() {
         "a size-mismatched resume must not produce a final file"
     );
     fixture.pool.close().await;
+}
+
+/// FUN-53: traditional PEM private keys (PKCS#1 `BEGIN RSA PRIVATE KEY` and
+/// PKCS#8 `BEGIN PRIVATE KEY`) authenticate. Only the OpenSSH format loaded
+/// before, so these keys failed as a generic `sftp_auth_failed`. The password
+/// here is wrong, so only the key can succeed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fun53_pem_rsa_private_keys_authenticate() {
+    for (label, pem) in [
+        ("pkcs1", include_str!("fixtures/ssh/test-rsa-pkcs1.pem")),
+        ("pkcs8", include_str!("fixtures/ssh/test-rsa-pkcs8.pem")),
+    ] {
+        let mut files = HashMap::new();
+        files.insert("/key.bin".to_string(), b"fun53-payload".to_vec());
+        let server =
+            common::sftp_server::start_sftp_server(common::sftp_server::SftpServerConfig {
+                files,
+                required_credentials: Some(("keyuser".into(), "not-the-password".into())),
+                ..Default::default()
+            })
+            .await;
+        let (_db, pool) = test_pool(&format!("fun53-{label}")).await;
+        let mut request = probe_request(
+            format!("sftp://{}:{}/key.bin", server.addr.ip(), server.addr.port()),
+            pool,
+        );
+        request.credentials = Some(tauri_app_lib::db::TaskCredentials {
+            username: "keyuser".into(),
+            password: "wrong".into(),
+            private_key_data: Some(pem.to_string()),
+            private_key_passphrase: None,
+        });
+        let output = new_engine()
+            .probe(request)
+            .await
+            .unwrap_or_else(|error| panic!("{label} key must authenticate: {error}"));
+        assert_eq!(output.total_size, b"fun53-payload".len() as i64, "{label}");
+    }
 }

@@ -204,6 +204,36 @@ impl Default for EngineRegistry {
     }
 }
 
+/// FUN-45: probes parse manifests and playlists fetched from the network, so a
+/// parser panic has to become an error. A Tauri async command whose future
+/// panics never replies, which left the new-download dialog probing forever
+/// and stalled a whole `import_urls` batch behind one bad URL.
+pub(crate) async fn unwind_safe_probe<F>(probe: F) -> Result<ProbeOutput, DownloadError>
+where
+    F: Future<Output = Result<ProbeOutput, DownloadError>>,
+{
+    match futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(probe)).await {
+        Ok(result) => result,
+        Err(payload) => {
+            let detail = payload
+                .downcast_ref::<&str>()
+                .map(|detail| (*detail).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            tracing::error!(%detail, "probe panicked");
+            Err(DownloadError::Other(
+                crate::models::AppErrorPayload::new(
+                    "unknown_error",
+                    format!("The probe crashed: {detail}"),
+                    false,
+                    vec!["check_url"],
+                )
+                .command_error(),
+            ))
+        }
+    }
+}
+
 impl EngineRegistry {
     pub fn new() -> Result<Self, String> {
         let proxy_config = ResolvedProxyConfig::shared_default();
@@ -268,6 +298,10 @@ impl EngineRegistry {
     }
 
     pub async fn probe(&self, request: ProbeRequest) -> Result<ProbeOutput, DownloadError> {
+        unwind_safe_probe(self.probe_inner(request)).await
+    }
+
+    async fn probe_inner(&self, request: ProbeRequest) -> Result<ProbeOutput, DownloadError> {
         let mut engine = self
             .engine_for_uri(&request.uri)
             .map_err(DownloadError::Other)?;
@@ -328,5 +362,27 @@ impl EngineRegistry {
                 .delete_runtime_task(&task.id, &task.source_key, delete_files)
                 .await;
         }
+    }
+}
+
+#[cfg(test)]
+mod probe_guard_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fun45_panicking_probe_becomes_a_stable_error() {
+        let error = unwind_safe_probe(async {
+            panic!("cannot convert float seconds to Duration: value is negative");
+        })
+        .await
+        .expect_err("a panic is reported as an error");
+        let payload: crate::models::AppErrorPayload =
+            serde_json::from_str(&error.to_string()).expect("structured payload");
+        assert_eq!(payload.code, "unknown_error");
+        assert!(
+            payload.message.contains("value is negative"),
+            "{}",
+            payload.message
+        );
     }
 }

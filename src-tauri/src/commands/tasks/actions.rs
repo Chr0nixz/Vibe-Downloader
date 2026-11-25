@@ -216,6 +216,47 @@ pub async fn reorder_queued_tasks(
     Ok(())
 }
 
+/// Stops the task's worker and records the user pause. The caller must hold
+/// the per-task runtime lock.
+///
+/// ARC-68: when the engine stops inside the grace period, the supervisor's
+/// cancellation convergence records the pause before the drained handle
+/// resolves, so an already-paused task here is the normal success path, not
+/// an illegal Paused -> Paused transition.
+pub(crate) async fn pause_task_locked<T: crate::events::DownloadEventTarget + ?Sized>(
+    app: &T,
+    pool: &sqlx::SqlitePool,
+    downloads: &tokio::sync::Mutex<std::collections::HashMap<String, crate::DownloadControl>>,
+    request_headers: &tokio::sync::Mutex<std::collections::HashMap<String, crate::RequestHeaders>>,
+    id: &str,
+    drain_grace: std::time::Duration,
+) -> Result<(), String> {
+    crate::remove_and_drain_control(downloads, request_headers, id, drain_grace).await?;
+    if db::get_task_record(pool, id)
+        .await?
+        .is_some_and(|task| task.status == TaskStatus::Paused)
+    {
+        return Ok(());
+    }
+    match crate::state_machine::transition_task_to_paused(app, pool, id).await {
+        Ok(_) => Ok(()),
+        // ARC-30: a stable code, not free text — bulk statistics and the
+        // frontend dispatch on the code, so message rewording is inert. An
+        // illegal transition here means the task left a pausable state after
+        // the UI last saw it, which is the same stale-view condition.
+        Err(TransitionError::Conflict { .. } | TransitionError::Illegal { .. }) => {
+            Err(AppErrorPayload::new(
+                "task_state_changed",
+                "Task state changed concurrently, please refresh.",
+                false,
+                Vec::new(),
+            )
+            .command_error())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn pause_task(
@@ -226,45 +267,15 @@ pub async fn pause_task(
     // R-2.3: Serialize against start_task and other user actions on the same task.
     let _guard = state.task_runtime_locks.lock(&id).await;
     tracing::info!(task_id = %id, "pausing task");
-    crate::remove_and_drain_control(
+    pause_task_locked(
+        &app,
+        &state.pool,
         &state.downloads,
         &state.request_headers,
         &id,
         crate::USER_ACTION_DRAIN_GRACE,
     )
     .await?;
-    match crate::state_machine::transition_task_with_runtime_input(
-        &app,
-        &state.pool,
-        &id,
-        crate::state_machine::TaskTransitionInput {
-            target: TaskStatus::Paused,
-            downloaded_bytes: None,
-            speed_bps: 0,
-            connection_count: 0,
-            health_summary: Some("Paused"),
-            error_message: None,
-            event_type: Some("paused"),
-            event_message: Some("Paused"),
-        },
-        Some((crate::models::SegmentStatus::Pending, None, None)),
-    )
-    .await
-    {
-        Ok(_) => {}
-        Err(TransitionError::Conflict { .. }) => {
-            // ARC-30: a stable code, not free text — bulk statistics and the
-            // frontend dispatch on the code, so message rewording is inert.
-            return Err(AppErrorPayload::new(
-                "task_state_changed",
-                "Task state changed concurrently, please refresh.",
-                false,
-                Vec::new(),
-            )
-            .command_error());
-        }
-        Err(error) => return Err(error.into()),
-    }
     let task = require_task(&state.pool, &id).await?;
     emit_task_progress_snapshot(&app, &task);
     emit_queue_changed_with_ids(&app, Some(vec![id.clone()]));

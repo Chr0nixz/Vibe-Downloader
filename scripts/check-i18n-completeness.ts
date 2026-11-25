@@ -12,6 +12,10 @@
  *    bundle, which the locale-to-locale diff cannot see.
  *
  * Usage: pnpm check:i18n [--stable-only]
+ *
+ * `--stable-only` covers en and zh-CN, and is what `verify:frontend` and CI run:
+ * beta locales are updated only on request, so their gaps must not fail CI. The
+ * plain command still audits all seven when that update is being done.
  */
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";

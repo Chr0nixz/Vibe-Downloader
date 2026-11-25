@@ -1,7 +1,7 @@
 use crate::download::lifecycle::JoinSet;
 use crate::download::owned_fs as fs;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{atomic::Ordering, Arc},
     time::{Duration, Instant},
@@ -15,6 +15,7 @@ use reqwest::{
     header::{ACCEPT_ENCODING, RANGE},
     Client, RequestBuilder, StatusCode,
 };
+use sha2::Digest;
 use sqlx::SqlitePool;
 use tauri::AppHandle;
 use tokio::{
@@ -30,6 +31,7 @@ use super::playlist::{
     HlsSegment, MediaPlaylist, PlaylistKind,
 };
 use crate::download::error::engine_error;
+use crate::download::media_check;
 use crate::download::retry::RetryPolicy;
 use crate::download::{
     engine::EngineFuture, http::HttpEngine, read_body_limited, read_with_idle_timeout,
@@ -312,12 +314,146 @@ impl SelectedExternalTrack {
                 }
             })
             .collect();
-        if cleaned.is_empty() {
-            "track".to_string()
+        let readable = if cleaned.is_empty() {
+            "track"
         } else {
-            cleaned
+            cleaned.as_str()
+        };
+        // FUN-48: the last path segment alone collides across renditions
+        // (`audio/en/prog_index.m3u8` and `audio/es/prog_index.m3u8`), so two
+        // selected tracks shared one staging folder and one language. A digest
+        // of the full URL keeps the folder unique and, being SHA-256 rather
+        // than `DefaultHasher`, stable across builds for resumed tasks.
+        let digest = hex::encode(&sha2::Sha256::digest(self.url.as_bytes())[..8]);
+        let readable: String = readable.chars().take(48).collect();
+        format!("{readable}-{digest}")
+    }
+}
+
+/// FUN-46: segments already planned, keyed by media sequence (unique per
+/// segment in a stream) with the discontinuity number each was stored under.
+///
+/// A playlist that omits `EXT-X-DISCONTINUITY-SEQUENCE` restarts its count
+/// whenever a discontinuity leaves the live window, so the same segment came
+/// back under a new `(discontinuity, media)` key, was downloaded again and
+/// sorted ahead of earlier media. New segments are re-numbered relative to the
+/// first already-known segment of the poll, which keeps file names, database
+/// keys and output order stable.
+#[derive(Debug, Default)]
+struct SeenSegments {
+    by_media: HashMap<i64, i64>,
+    /// `(media, discontinuity)` of the highest media sequence seen.
+    newest: Option<(i64, i64)>,
+}
+
+impl SeenSegments {
+    fn insert(&mut self, media_sequence: i64, discontinuity_sequence: i64) {
+        self.by_media.insert(media_sequence, discontinuity_sequence);
+        if self
+            .newest
+            .is_none_or(|(newest, _)| media_sequence > newest)
+        {
+            self.newest = Some((media_sequence, discontinuity_sequence));
         }
     }
+
+    /// Segments of one playlist fetch not seen before, re-numbered onto the
+    /// discontinuity numbering already stored.
+    fn take_new(&mut self, segments: &[HlsSegment]) -> Vec<HlsSegment> {
+        let anchored = segments.iter().find_map(|segment| {
+            self.by_media
+                .get(&segment.media_sequence)
+                .map(|stored| stored - segment.discontinuity_sequence)
+        });
+        // No overlap (first fetch, or the window skipped ahead): numbering may
+        // not fall below the newest stored segment's.
+        let offset = anchored
+            .or_else(|| {
+                let (newest_media, newest_disc) = self.newest?;
+                let first = segments.first()?;
+                (first.media_sequence > newest_media)
+                    .then(|| (newest_disc - first.discontinuity_sequence).max(0))
+            })
+            .unwrap_or(0);
+        let mut fresh = Vec::new();
+        for segment in segments {
+            if self.by_media.contains_key(&segment.media_sequence) {
+                continue;
+            }
+            let mut segment = segment.clone();
+            segment.discontinuity_sequence = segment.discontinuity_sequence.saturating_add(offset);
+            self.insert(segment.media_sequence, segment.discontinuity_sequence);
+            fresh.push(segment);
+        }
+        fresh
+    }
+}
+
+/// FUN-49: completed segments of one external track, appended as JSON lines
+/// to the track's staging folder the moment each finishes. Track progress
+/// used to live only in memory: a resumed VOD track downloaded everything
+/// again, a resumed live track forgot earlier sessions (their files became
+/// orphans), and finishing a paused recording found no track playlist.
+const TRACK_STATE_FILE: &str = "segments.jsonl";
+
+/// `(file name, duration ms, discontinuity, media sequence)` of a completed
+/// track segment, the shape `write_external_track_playlist` consumes.
+type TrackSegment = (String, i64, i64, i64);
+
+/// Track segments recorded by earlier sessions whose files are still staged.
+/// Malformed lines (a write cut short by a crash) and names that are not a
+/// plain file in `dir` are skipped.
+async fn load_track_state(dir: &Path) -> Vec<TrackSegment> {
+    let path = dir.join(TRACK_STATE_FILE);
+    let Ok(bytes) = crate::download::read_local_file_limited(&path, CONTROL_PLANE_MAX_BYTES).await
+    else {
+        return Vec::new();
+    };
+    let mut by_media: HashMap<i64, TrackSegment> = HashMap::new();
+    for line in String::from_utf8_lossy(&bytes).lines() {
+        let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let (Some(file), Some(duration_ms), Some(disc), Some(media)) = (
+            entry.get("file").and_then(|v| v.as_str()),
+            entry.get("durationMs").and_then(|v| v.as_i64()),
+            entry.get("disc").and_then(|v| v.as_i64()),
+            entry.get("media").and_then(|v| v.as_i64()),
+        ) else {
+            continue;
+        };
+        let plain_name = Path::new(file).file_name().and_then(|name| name.to_str()) == Some(file);
+        if !plain_name || !fs::try_exists(dir.join(file)).await.unwrap_or(false) {
+            continue;
+        }
+        by_media.insert(media, (file.to_string(), duration_ms, disc, media));
+    }
+    by_media.into_values().collect()
+}
+
+async fn append_track_state(dir: &Path, segment: &TrackSegment) -> Result<(), String> {
+    let (file, duration_ms, disc, media) = segment;
+    let line = format!(
+        "{}\n",
+        serde_json::json!({ "file": file, "durationMs": duration_ms, "disc": disc, "media": media })
+    );
+    let mut state = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(TRACK_STATE_FILE))
+        .await
+        .map_err(|e| {
+            AppErrorPayload::disk_write_failed(format!("Could not record HLS track progress: {e}"))
+                .command_error()
+        })?;
+    state.write_all(line.as_bytes()).await.map_err(|e| {
+        AppErrorPayload::disk_write_failed(format!("Could not record HLS track progress: {e}"))
+            .command_error()
+    })?;
+    state.flush().await.map_err(|e| {
+        AppErrorPayload::disk_write_failed(format!("Could not record HLS track progress: {e}"))
+            .command_error()
+    })
 }
 
 #[derive(Debug)]
@@ -325,7 +461,7 @@ struct LiveExternalTrack {
     url: String,
     kind: String,
     staging_dir: PathBuf,
-    seen: HashSet<(i64, i64)>,
+    seen: SeenSegments,
     // ARC-36: entries carry (discontinuity, media) sequence keys so the final
     // playlist can be written in declared order, not poll/worker order.
     completed: Vec<(String, i64, i64, i64)>,
@@ -623,9 +759,15 @@ async fn run_hls_download(engine: HlsEngine, context: DownloadContext) -> Result
         let mut extra_inputs = Vec::new();
         if let Some(state) = hls_state.as_ref() {
             for track in collect_selected_external_tracks(state)? {
-                let playlist = staging_dir
-                    .join(format!("{}_{}", track.kind, track.safe_name()))
-                    .join("local.m3u8");
+                let track_dir = staging_dir.join(format!("{}_{}", track.kind, track.safe_name()));
+                // FUN-49: a recording paused before finishing has no track
+                // playlist yet; rebuild it from the recorded segments.
+                let recorded = load_track_state(&track_dir).await;
+                let playlist = if recorded.is_empty() {
+                    track_dir.join("local.m3u8")
+                } else {
+                    write_external_track_playlist(&track_dir, &recorded).await?
+                };
                 if !fs::try_exists(&playlist).await.unwrap_or(false) {
                     return Err(engine_error(
                         "hls_track_failed",
@@ -759,12 +901,18 @@ async fn run_hls_download(engine: HlsEngine, context: DownloadContext) -> Result
             let media = parse_media_playlist(&body)?;
             let track_dir = staging_dir.join(format!("{}_{}", track.kind, track.safe_name()));
             if media.kind.is_live_like() && !media.end_list {
+                // FUN-49: earlier sessions' segments stay in the recording.
+                let completed = load_track_state(&track_dir).await;
+                let mut seen = SeenSegments::default();
+                for (_, _, disc, media) in &completed {
+                    seen.insert(*media, *disc);
+                }
                 live_tracks.push(LiveExternalTrack {
                     url: track.url,
                     kind: track.kind,
                     staging_dir: track_dir,
-                    seen: HashSet::new(),
-                    completed: Vec::new(),
+                    seen,
+                    completed,
                 });
             } else {
                 match download_hls_rendition(
@@ -829,7 +977,7 @@ async fn run_hls_download(engine: HlsEngine, context: DownloadContext) -> Result
             gap.get("discontinuitySequence").and_then(|v| v.as_i64()),
             gap.get("mediaSequence").and_then(|v| v.as_i64()),
         ) {
-            seen.insert((disc, sequence));
+            seen.insert(sequence, disc);
         }
     }
     let mut progress_gate = TaskProgressEmitGate::default();
@@ -866,12 +1014,7 @@ async fn run_hls_download(engine: HlsEngine, context: DownloadContext) -> Result
         reject_unsupported_media_playlist(&media_body)?;
         let media = parse_media_playlist(&media_body)?;
         let _playlist_sequence = media.media_sequence;
-        let new_segments = media
-            .segments
-            .iter()
-            .filter(|segment| seen.insert((segment.discontinuity_sequence, segment.media_sequence)))
-            .cloned()
-            .collect::<Vec<_>>();
+        let new_segments = seen.take_new(&media.segments);
         if new_segments.is_empty() {
             idle_polls += 1;
         } else {
@@ -1258,6 +1401,13 @@ async fn download_hls_segments(
                 // remaining workers; returning Err drives the failure state.
                 workers.abort_all();
                 progress_gate.flush(app);
+                // FUN-47: a refused body keeps its own code, so the task says
+                // the server sent something other than media.
+                if crate::models::AppErrorPayload::code_from_stored(None, Some(&error)).as_deref()
+                    == Some("hls_segment_invalid")
+                {
+                    return Err(error);
+                }
                 return Err(engine_error(
                     "hls_segment_failed",
                     format!("HLS segment download failed: {error}"),
@@ -1446,7 +1596,7 @@ async fn download_hls_segment_once(
     }
 
     let key = plan.key.as_ref();
-    if let Some(key) = key {
+    let downloaded = if let Some(key) = key {
         stream_encrypted_hls_segment(
             client,
             request_headers,
@@ -1459,7 +1609,7 @@ async fn download_hls_segment_once(
             fetch_cache,
             network_policy,
         )
-        .await
+        .await?
     } else {
         // E-1 + E-2: Unencrypted segment - stream directly to disk with an
         // idle timeout (prevents stalled servers from holding a worker) and a
@@ -1521,8 +1671,32 @@ async fn download_hls_segment_once(
             AppErrorPayload::disk_write_failed(format!("Could not flush HLS segment: {e}"))
                 .command_error()
         })?;
-        Ok(i64::try_from(downloaded).unwrap_or(i64::MAX))
+        i64::try_from(downloaded).unwrap_or(i64::MAX)
+    };
+    validate_hls_segment_body(plan).await?;
+    Ok(downloaded)
+}
+
+/// FUN-47: a 2xx response is not proof of media. HLS segments may be MPEG-TS,
+/// fMP4, packed audio (ADTS, MP3 or AC-3 behind an ID3 tag) or WebVTT, so only
+/// an unmistakable error page is refused, and only after AES-128 decryption.
+/// Recoverable: error pages are often transient, and the segment retry loop
+/// re-fetches before the failure (or a tolerated gap) is recorded.
+async fn validate_hls_segment_body(plan: &SegmentDownloadPlan) -> Result<(), String> {
+    let head = media_check::read_head(&plan.local_path)
+        .await
+        .map_err(|e| format!("Could not read HLS segment: {e}"))?;
+    if media_check::looks_like_markup(&head) {
+        return Err(engine_error(
+            "hls_segment_invalid",
+            format!(
+                "HLS segment {} is not media: the server returned an HTML or XML page.",
+                plan.media_sequence
+            ),
+            true,
+        ));
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1947,20 +2121,30 @@ async fn download_hls_rendition(
             true,
         ));
     }
-    let plans = build_hls_segment_plans(task_id, staging_dir, media_url, segments)?;
-    let completed = download_hls_rendition_segments(
-        pool,
-        client,
-        request_headers,
-        origin,
-        speed_limiter,
-        cancel_token,
-        connection_limit,
-        plans,
-        fetch_cache,
-        network_policy,
-    )
-    .await?;
+    // FUN-49: segments an earlier session finished are reused, not fetched.
+    let mut completed = load_track_state(staging_dir).await;
+    let restored: std::collections::HashSet<i64> =
+        completed.iter().map(|(_, _, _, media)| *media).collect();
+    let plans = build_hls_segment_plans(task_id, staging_dir, media_url, segments)?
+        .into_iter()
+        .filter(|plan| !restored.contains(&plan.media_sequence))
+        .collect();
+    completed.extend(
+        download_hls_rendition_segments(
+            pool,
+            client,
+            request_headers,
+            origin,
+            speed_limiter,
+            cancel_token,
+            connection_limit,
+            plans,
+            fetch_cache,
+            network_policy,
+            staging_dir,
+        )
+        .await?,
+    );
     if cancel_token.is_cancelled() {
         return Err("Download canceled.".to_string());
     }
@@ -2003,16 +2187,7 @@ async fn poll_live_external_track(
     })?;
     reject_unsupported_media_playlist(&body)?;
     let media = parse_media_playlist(&body)?;
-    let new_segments = media
-        .segments
-        .iter()
-        .filter(|segment| {
-            track
-                .seen
-                .insert((segment.discontinuity_sequence, segment.media_sequence))
-        })
-        .cloned()
-        .collect::<Vec<_>>();
+    let new_segments = track.seen.take_new(&media.segments);
     if new_segments.is_empty() {
         return Ok(());
     }
@@ -2033,6 +2208,7 @@ async fn poll_live_external_track(
         plans,
         fetch_cache,
         network_policy,
+        &track.staging_dir,
     )
     .await?;
     track.completed.extend(completed);
@@ -2051,7 +2227,8 @@ async fn download_hls_rendition_segments(
     plans: Vec<SegmentDownloadPlan>,
     fetch_cache: Arc<HlsTaskFetchCache>,
     network_policy: &crate::download::network_policy::NetworkPolicy,
-) -> Result<Vec<(String, i64, i64, i64)>, String> {
+    state_dir: &Path,
+) -> Result<Vec<TrackSegment>, String> {
     let mut pending = plans.into_iter();
     let mut workers = JoinSet::new();
     let mut active = 0_usize;
@@ -2117,12 +2294,19 @@ async fn download_hls_rendition_segments(
         let (local_name, duration_ms, discontinuity_sequence, media_sequence, result) =
             joined.map_err(|e| format!("A HLS track worker stopped unexpectedly: {e}"))?;
         match result.result {
-            Ok(()) => completed.push((
-                local_name,
-                duration_ms,
-                discontinuity_sequence,
-                media_sequence,
-            )),
+            Ok(()) => {
+                let segment = (
+                    local_name,
+                    duration_ms,
+                    discontinuity_sequence,
+                    media_sequence,
+                );
+                if let Err(error) = append_track_state(state_dir, &segment).await {
+                    workers.abort_all();
+                    return Err(error);
+                }
+                completed.push(segment);
+            }
             Err(_) if cancel_token.is_cancelled() => {
                 workers.abort_all();
                 break;
@@ -2219,6 +2403,15 @@ async fn finalize_hls_task(
             cancel_token,
         )
         .await?;
+        let expectation = hls_output_expectation(pool, &task.id).await?;
+        if let Err(detail) = media_check::check_remux_output(&mp4_temp, expectation).await {
+            let _ = fs::remove_file(&mp4_temp).await;
+            return Err(engine_error(
+                "hls_output_incomplete",
+                format!("ffmpeg produced an incomplete HLS file ({detail}). The downloaded segments were kept."),
+                false,
+            ));
+        }
     } else {
         let segments = db::list_hls_segments(pool, &task.id).await?;
         if !extra_inputs.is_empty()
@@ -2284,10 +2477,54 @@ async fn finalize_hls_task(
 }
 
 fn tolerable_missing_fragment(error: &str) -> bool {
+    // FUN-47: an error page in place of a segment is a gap like a 404.
     matches!(
         AppErrorPayload::code_from_stored(None, Some(error)).as_deref(),
-        Some("http_not_found" | "hls_segment_stalled" | "http_timeout" | "http_connection_failed")
+        Some(
+            "http_not_found"
+                | "hls_segment_stalled"
+                | "http_timeout"
+                | "http_connection_failed"
+                | "hls_segment_invalid"
+        )
     )
+}
+
+/// FUN-47: what the remux output is held to. The HLS demuxer skips a segment
+/// it cannot read and still exits 0, so output duration is compared with the
+/// `EXTINF` sum, but only for a VOD list without discontinuities: live and
+/// event recordings may stop anywhere, and a discontinuity resets timestamps,
+/// so neither sum is a fair measure there. Those outputs only have to hold
+/// playable media.
+async fn hls_output_expectation(
+    pool: &SqlitePool,
+    task_id: &str,
+) -> Result<media_check::OutputExpectation, String> {
+    let is_vod = db::get_hls_task(pool, task_id)
+        .await?
+        .is_some_and(|state| state.playlist_kind == PlaylistKind::Vod.as_str());
+    if !is_vod {
+        return Ok(media_check::OutputExpectation::default());
+    }
+    let segments = db::list_hls_segments(pool, task_id).await?;
+    let completed: Vec<_> = segments
+        .iter()
+        .filter(|segment| segment.status == SegmentStatus::Completed)
+        .collect();
+    if completed
+        .windows(2)
+        .any(|pair| pair[0].discontinuity_sequence != pair[1].discontinuity_sequence)
+    {
+        return Ok(media_check::OutputExpectation::default());
+    }
+    let total_ms = completed
+        .iter()
+        .map(|segment| segment.duration_ms.max(0))
+        .fold(0_i64, i64::saturating_add);
+    Ok(media_check::OutputExpectation {
+        expected_seconds: (total_ms > 0).then(|| total_ms as f64 / 1000.0),
+        ..media_check::OutputExpectation::default()
+    })
 }
 
 fn safe_ts_playlist(media: &MediaPlaylist) -> bool {
@@ -2777,13 +3014,13 @@ async fn emit_hls_progress(
 async fn existing_hls_progress(
     pool: &SqlitePool,
     task_id: &str,
-) -> Result<(i64, HashSet<(i64, i64)>), String> {
+) -> Result<(i64, SeenSegments), String> {
     let mut downloaded_total = 0_i64;
-    let mut seen = HashSet::new();
+    let mut seen = SeenSegments::default();
     for segment in db::list_hls_segments(pool, task_id).await? {
         if segment.status == SegmentStatus::Completed {
             downloaded_total += segment.downloaded_bytes;
-            seen.insert((segment.discontinuity_sequence, segment.media_sequence));
+            seen.insert(segment.media_sequence, segment.discontinuity_sequence);
         }
     }
     Ok((downloaded_total, seen))
@@ -3197,5 +3434,132 @@ mod tests {
             .expect("retry");
         assert_eq!(second, [2_u8; 16]);
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[cfg(test)]
+mod fun46_live_window_tests {
+    use super::*;
+
+    fn poll(seen: &mut SeenSegments, playlist: &str) -> Vec<(i64, i64)> {
+        let media = parse_media_playlist(playlist).expect("playlist parses");
+        seen.take_new(&media.segments)
+            .into_iter()
+            .map(|segment| (segment.media_sequence, segment.discontinuity_sequence))
+            .collect()
+    }
+
+    /// Three polls of a live window in which an ad-break discontinuity before
+    /// media 11 slides out. `with_tag` decides whether the server publishes
+    /// EXT-X-DISCONTINUITY-SEQUENCE as the spec requires.
+    fn sliding_window(with_tag: bool) -> Vec<(i64, i64)> {
+        let tag = |count: i64| {
+            if with_tag {
+                format!("#EXT-X-DISCONTINUITY-SEQUENCE:{count}\n")
+            } else {
+                String::new()
+            }
+        };
+        let mut seen = SeenSegments::default();
+        let mut stored = Vec::new();
+        stored.extend(poll(
+            &mut seen,
+            &format!("#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:10\n{}#EXTINF:2,\ns10.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:2,\ns11.ts\n#EXTINF:2,\ns12.ts\n", tag(0)),
+        ));
+        // media 10 and the discontinuity tag left the window.
+        stored.extend(poll(
+            &mut seen,
+            &format!("#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:11\n{}#EXTINF:2,\ns11.ts\n#EXTINF:2,\ns12.ts\n#EXTINF:2,\ns13.ts\n", tag(1)),
+        ));
+        // The window skipped ahead past everything stored.
+        stored.extend(poll(
+            &mut seen,
+            &format!(
+                "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:20\n{}#EXTINF:2,\ns20.ts\n",
+                tag(1)
+            ),
+        ));
+        stored
+    }
+
+    #[test]
+    fn fun46_discontinuity_leaving_the_window_neither_duplicates_nor_reorders() {
+        let expected = vec![(10, 0), (11, 1), (12, 1), (13, 1), (20, 1)];
+        for with_tag in [true, false] {
+            let mut stored = sliding_window(with_tag);
+            assert_eq!(stored, expected, "with_tag={with_tag}: each segment once");
+            // The output is ordered by (discontinuity, media); it must match
+            // media order.
+            stored.sort_unstable_by_key(|(media, disc)| (*disc, *media));
+            assert_eq!(stored, expected, "with_tag={with_tag}: output order");
+        }
+    }
+
+    #[test]
+    fn fun46_restored_segments_seed_the_index() {
+        // Segments completed in an earlier session (and gaps) are known by
+        // media sequence, so a resumed poll does not fetch them again.
+        let mut seen = SeenSegments::default();
+        seen.insert(11, 1);
+        seen.insert(12, 1);
+        let new = poll(
+            &mut seen,
+            "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:11\n#EXTINF:2,\ns11.ts\n#EXTINF:2,\ns12.ts\n#EXTINF:2,\ns13.ts\n",
+        );
+        assert_eq!(new, vec![(13, 1)]);
+    }
+}
+
+#[cfg(test)]
+mod fun49_track_state_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fun49_track_state_survives_and_rejects_bad_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "vibe-fun49-state-{}-{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        std::fs::write(dir.join("seg-0-1.ts"), b"a").expect("write segment");
+        std::fs::write(dir.join("seg-0-2.ts"), b"b").expect("write segment");
+
+        append_track_state(&dir, &("seg-0-1.ts".into(), 2000, 0, 1))
+            .await
+            .expect("append");
+        append_track_state(&dir, &("seg-0-2.ts".into(), 2000, 0, 2))
+            .await
+            .expect("append");
+        // Recorded again after a retry: still one entry.
+        append_track_state(&dir, &("seg-0-2.ts".into(), 2000, 0, 2))
+            .await
+            .expect("append");
+        // File removed from staging: not restorable.
+        append_track_state(&dir, &("seg-0-3.ts".into(), 2000, 0, 3))
+            .await
+            .expect("append");
+        // A name that escapes the track folder must never be trusted.
+        append_track_state(&dir, &("../outside.ts".into(), 2000, 0, 4))
+            .await
+            .expect("append");
+        // A line cut short by a crash.
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join(TRACK_STATE_FILE))
+            .expect("open state");
+        std::io::Write::write_all(&mut file, b"{\"file\":\"seg-0-5.ts\",\"dur").expect("write");
+
+        let mut restored = load_track_state(&dir).await;
+        restored.sort_by_key(|(_, _, _, media)| *media);
+        assert_eq!(
+            restored,
+            vec![
+                ("seg-0-1.ts".to_string(), 2000, 0, 1),
+                ("seg-0-2.ts".to_string(), 2000, 0, 2),
+            ]
+        );
+        assert!(load_track_state(&dir.join("missing")).await.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

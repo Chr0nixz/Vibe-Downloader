@@ -13,7 +13,9 @@ use crate::{
     AppState,
 };
 
-use super::{task_from_record_with_files, tasks_from_records_with_files};
+use super::{
+    task_from_record_with_files, tasks_from_records_with_completion, tasks_from_records_with_files,
+};
 
 const QUEUE_PRIORITY_STRIDE: i64 = 1_000_000_000_000;
 
@@ -154,7 +156,9 @@ pub async fn list_tasks_page(
         cursor_id: None,
     };
     let page = db::list_task_records_page(&state.pool, &query).await?;
-    let tasks = tasks_from_records_with_files(&state.pool, page.items).await?;
+    let tasks =
+        tasks_from_records_with_completion(&state.pool, page.items, &page.completed_at_by_id)
+            .await?;
     Ok(ListTasksResult {
         items: tasks,
         total: page.total.to_string(),
@@ -279,19 +283,23 @@ pub async fn list_tasks_cursor(
         cursor_id: cursor.as_ref().map(|cursor| cursor.id.clone()),
     };
     let page = db::list_task_records_cursor(&state.pool, &query).await?;
+    // The cursor names the last row's position as the page query saw it. A
+    // completion time read afterwards could belong to a row that finished in
+    // between, and would send the next page back over the whole status group.
     let next_cursor = page
         .has_more
-        .then(|| {
-            let record = page.items.last()?;
+        .then(|| page.items.last())
+        .flatten()
+        .map(|record| {
             serde_json::to_string(&TaskCursor {
-                sort_value: task_cursor_value(record, &sort_key),
+                sort_value: task_cursor_value(record, &sort_key, page.completed_at(&record.id)),
                 id: record.id.clone(),
             })
             .unwrap_or_default()
-            .into()
-        })
-        .flatten();
-    let tasks = tasks_from_records_with_files(&state.pool, page.items).await?;
+        });
+    let tasks =
+        tasks_from_records_with_completion(&state.pool, page.items, &page.completed_at_by_id)
+            .await?;
     let options = if cursor.is_some() {
         db::TaskFilterOptions {
             sources: Vec::new(),
@@ -311,7 +319,7 @@ pub async fn list_tasks_cursor(
     })
 }
 
-fn task_cursor_value(task: &TaskRecord, sort_key: &str) -> String {
+fn task_cursor_value(task: &TaskRecord, sort_key: &str, completed_at: Option<&str>) -> String {
     match sort_key {
         "created_at" => task.created_at.clone(),
         "file_size" => task.total_size.to_string(),
@@ -323,7 +331,7 @@ fn task_cursor_value(task: &TaskRecord, sort_key: &str) -> String {
             }
         }
         "speed" => task.speed_bps.to_string(),
-        "status" => status_rank(task.status).to_string(),
+        "status" => db::status_group_cursor_value(task.status, &task.created_at, completed_at),
         "queue_order" => queue_order_value(task).to_string(),
         _ => task.updated_at.clone(),
     }
@@ -338,19 +346,6 @@ fn queue_order_value(task: &TaskRecord) -> i64 {
     // Queue positions are spaced by 1,000; this stride preserves scheduler
     // priority ordering while leaving ample room for large persisted queues.
     i64::from(priority_rank) * QUEUE_PRIORITY_STRIDE + task.queue_position
-}
-
-fn status_rank(status: TaskStatus) -> i32 {
-    match status {
-        TaskStatus::Downloading => 0,
-        TaskStatus::Retrying => 1,
-        TaskStatus::Queued => 2,
-        TaskStatus::Paused => 3,
-        TaskStatus::WaitingNetwork => 4,
-        TaskStatus::NeedsAttention => 5,
-        TaskStatus::Failed => 6,
-        TaskStatus::Completed => 7,
-    }
 }
 
 #[tauri::command]

@@ -16,6 +16,17 @@ import {
 import { Input } from "@/components/ui/input";
 import type { Platform } from "@/lib/platform";
 
+/** Lets a typed key name find the glyphs macOS labels use. */
+const KEY_NAME_GLYPHS: Record<string, string> = {
+  shift: "⇧",
+  alt: "⌥",
+  option: "⌥",
+  cmd: "⌘",
+  command: "⌘",
+  delete: "⌫",
+  backspace: "⌫",
+};
+
 interface ShortcutEntry {
   /** Every chord that runs this action; listed once, not once per chord. */
   keys: string[];
@@ -53,17 +64,19 @@ export function ShortcutPanel({
   const searchRef = useRef<HTMLInputElement>(null);
   const groups = useMemo(() => buildGroups(t, platform), [t, platform]);
   // Filter by action name or by key ("R", "Shift"), so "what does Ctrl+R do"
-  // and "how do I pause" are both one word away.
+  // and "how do I pause" are both one word away. macOS shows glyphs, but people
+  // still type the key's name, so both spellings match.
   const visibleGroups = useMemo(() => {
     const needle = query.trim().toLowerCase();
     if (!needle) return groups;
+    const glyph = KEY_NAME_GLYPHS[needle];
     return groups
       .map((group) => ({
         ...group,
         shortcuts: group.shortcuts.filter(
           (shortcut) =>
             shortcut.label.toLowerCase().includes(needle) ||
-            shortcut.keys.some((keys) => keys.toLowerCase().includes(needle)),
+            shortcut.keys.some((keys) => keys.toLowerCase().includes(needle) || (glyph && keys.includes(glyph))),
         ),
       }))
       .filter((group) => group.shortcuts.length > 0);

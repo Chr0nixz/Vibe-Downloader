@@ -5,8 +5,9 @@
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
-use hls_m3u8::{MasterPlaylist as ParsedMasterPlaylist, MediaPlaylist as ParsedMediaPlaylist};
+use hls_m3u8::MasterPlaylist as ParsedMasterPlaylist;
 
 use crate::download::error::engine_error;
 use crate::models::{HlsMediaTrack, HlsVariant};
@@ -14,6 +15,25 @@ use crate::models::{HlsMediaTrack, HlsVariant};
 /// ARC-11: Clamp EXT-X-TARGETDURATION so a malicious/misconfigured playlist
 /// cannot pin a scheduler slot for hours between polls.
 pub(crate) const HLS_MAX_TARGET_DURATION_SECS: i64 = 60;
+
+/// PERF-22: segments accepted from one media playlist, matching the DASH
+/// per-Representation cap.
+pub(crate) const HLS_MAX_SEGMENTS: usize = 100_000;
+/// PERF-22: longest segment, key or init-map URI accepted. Signed CDN URLs
+/// run to a few kilobytes.
+const HLS_MAX_URI_BYTES: usize = 8 * 1024;
+/// PERF-22: per-segment address bytes (segment URI plus the key and init-map
+/// URIs it carries). Plans, persistence and the database row each hold their
+/// own copy, so this bounds what a playlist can make the engine allocate.
+const HLS_MAX_SEGMENT_ADDRESS_BYTES: usize = 32 * 1024 * 1024;
+
+fn playlist_too_large(detail: &str) -> String {
+    engine_error(
+        "hls_playlist_too_large",
+        format!("The HLS playlist is too large to process safely: {detail}."),
+        false,
+    )
+}
 
 pub(crate) fn clamp_hls_target_duration(value: i64) -> i64 {
     value.clamp(1, HLS_MAX_TARGET_DURATION_SECS)
@@ -64,8 +84,10 @@ pub(crate) struct HlsSegment {
     pub(crate) uri: String,
     pub(crate) duration_ms: i64,
     pub(crate) byte_range: Option<ByteRange>,
-    pub(crate) init_map: Option<HlsInitMap>,
-    pub(crate) key: Option<HlsKey>,
+    /// PERF-22: shared, not copied per segment: one huge key or map URI in
+    /// front of millions of segment lines used to be cloned into each one.
+    pub(crate) init_map: Option<Arc<HlsInitMap>>,
+    pub(crate) key: Option<Arc<HlsKey>>,
 }
 
 #[derive(Debug, Clone)]
@@ -93,18 +115,30 @@ pub(crate) fn is_master_playlist(body: &str) -> bool {
 }
 
 pub(crate) fn validate_playlist_syntax(body: &str) -> Result<(), String> {
-    let parsed = if is_master_playlist(body) {
-        ParsedMasterPlaylist::try_from(body).map(|_| ())
-    } else {
-        ParsedMediaPlaylist::try_from(body).map(|_| ())
-    };
-    parsed.map_err(|error| {
-        engine_error(
+    if !is_master_playlist(body) {
+        // FUN-45: media playlists are checked by this module's parser, not by
+        // hls_m3u8 0.7. That crate panics on a negative, NaN or infinite
+        // `EXTINF` (`#EXTINF:-1,` is common in IPTV lists), and it rejects a
+        // segment whose rounded duration exceeds TARGETDURATION, a stricter
+        // rule than players apply to lists they play fine.
+        return parse_media_playlist(body).map(|_| ());
+    }
+    // hls_m3u8 stays the gate for master playlists. It parses network input,
+    // so a panic is turned into a rejection instead of unwinding through a
+    // probe command, which never replies once its future panics.
+    match std::panic::catch_unwind(|| ParsedMasterPlaylist::try_from(body).map(|_| ())) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(engine_error(
             "hls_invalid_playlist",
             format!("HLS playlist could not be parsed: {error}"),
             false,
-        )
-    })
+        )),
+        Err(_) => Err(engine_error(
+            "hls_invalid_playlist",
+            "HLS master playlist could not be parsed.",
+            false,
+        )),
+    }
 }
 
 pub(crate) fn choose_master_variant(body: &str) -> Result<MasterVariant, String> {
@@ -191,8 +225,9 @@ pub(crate) fn parse_media_playlist(body: &str) -> Result<MediaPlaylist, String> 
     let mut media_sequence = 0_i64;
     let mut discontinuity_sequence = 0_i64;
     let mut next_duration = None;
-    let mut current_key: Option<HlsKey> = None;
-    let mut current_init_map: Option<HlsInitMap> = None;
+    let mut current_key: Option<Arc<HlsKey>> = None;
+    let mut current_init_map: Option<Arc<HlsInitMap>> = None;
+    let mut address_bytes = 0_usize;
     let mut current_byte_range: Option<ByteRange> = None;
     let mut next_byte_range_start: Option<i64> = None;
     let mut segments = Vec::new();
@@ -213,19 +248,60 @@ pub(crate) fn parse_media_playlist(body: &str) -> Result<MediaPlaylist, String> 
         } else if let Some(value) = line.strip_prefix("#EXT-X-PLAYLIST-TYPE:") {
             playlist_type = Some(value.trim().to_ascii_uppercase());
         } else if let Some(value) = line.strip_prefix("#EXT-X-KEY:") {
-            current_key = parse_key(value)?;
+            let key = parse_key(value)?;
+            if key
+                .as_ref()
+                .and_then(|key| key.uri.as_ref())
+                .is_some_and(|uri| uri.len() > HLS_MAX_URI_BYTES)
+            {
+                return Err(playlist_too_large("a key URI is too long"));
+            }
+            current_key = key.map(Arc::new);
         } else if let Some(value) = line.strip_prefix("#EXT-X-BYTERANGE:") {
             current_byte_range = parse_byte_range(value);
         } else if let Some(value) = line.strip_prefix("#EXTINF:") {
             next_duration = parse_extinf_duration(value);
+        } else if let Some(value) = line.strip_prefix("#EXT-X-DISCONTINUITY-SEQUENCE:") {
+            // FUN-46: numbering continues from the server's count of
+            // discontinuities that already left the live window. The tag is
+            // only meaningful before the first segment.
+            if segments.is_empty() {
+                discontinuity_sequence = value.trim().parse::<i64>().unwrap_or(0).max(0);
+            }
         } else if line == "#EXT-X-DISCONTINUITY" {
             discontinuity_sequence += 1;
             next_byte_range_start = None;
         } else if line == "#EXT-X-ENDLIST" {
             end_list = true;
         } else if let Some(value) = line.strip_prefix("#EXT-X-MAP:") {
-            current_init_map = Some(parse_init_map(value)?);
+            let map = parse_init_map(value)?;
+            if map.uri.len() > HLS_MAX_URI_BYTES {
+                return Err(playlist_too_large("an init map URI is too long"));
+            }
+            current_init_map = Some(Arc::new(map));
         } else if !line.starts_with('#') {
+            if line.len() > HLS_MAX_URI_BYTES {
+                return Err(playlist_too_large("a segment URI is too long"));
+            }
+            if segments.len() >= HLS_MAX_SEGMENTS {
+                return Err(playlist_too_large(&format!(
+                    "it lists more than {HLS_MAX_SEGMENTS} segments"
+                )));
+            }
+            address_bytes = address_bytes
+                .saturating_add(line.len())
+                .saturating_add(
+                    current_key
+                        .as_ref()
+                        .and_then(|key| key.uri.as_ref())
+                        .map_or(0, String::len),
+                )
+                .saturating_add(current_init_map.as_ref().map_or(0, |map| map.uri.len()));
+            if address_bytes > HLS_MAX_SEGMENT_ADDRESS_BYTES {
+                return Err(playlist_too_large(
+                    "its segment addresses exceed the size budget",
+                ));
+            }
             let sequence = media_sequence + segment_index;
             let byte_range = current_byte_range.take().map(|range| {
                 let start = range.start.or(next_byte_range_start).unwrap_or(0);
@@ -397,9 +473,18 @@ pub(crate) fn parse_attributes(value: &str) -> HashMap<String, String> {
     attrs
 }
 
+/// Longest `EXTINF` honoured. Real segments last seconds; the cap keeps a
+/// hostile value from overflowing the millisecond sums built from it.
+const HLS_MAX_EXTINF_MS: i64 = 24 * 60 * 60 * 1000;
+
 pub(crate) fn parse_extinf_duration(value: &str) -> Option<i64> {
-    let duration = value.split(',').next()?.trim().parse::<f64>().ok()?;
-    Some((duration.max(0.0) * 1000.0).round() as i64)
+    let seconds = value.split(',').next()?.trim().parse::<f64>().ok()?;
+    // FUN-45: `-1` (the IPTV "unknown length" convention), NaN and infinity
+    // carry no usable duration; they become 0 rather than failing the list.
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return Some(0);
+    }
+    Some(((seconds * 1000.0).round() as i64).min(HLS_MAX_EXTINF_MS))
 }
 
 pub(crate) fn parse_byte_range(value: &str) -> Option<ByteRange> {
@@ -595,5 +680,108 @@ seg1.ts\n\
 #EXT-X-ENDLIST\n";
         let tracks = parse_ext_x_media(media, "https://cdn.example/media.m3u8");
         assert!(tracks.is_empty());
+    }
+
+    #[test]
+    fn fun45_unusable_extinf_values_parse_without_panicking() {
+        // hls_m3u8 0.7 turned these into `Duration::from_secs_f64` panics.
+        for extinf in ["-1", "nan", "inf", "-inf", "-0.5"] {
+            let body = format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:{extinf},Channel\nhttp://iptv.example/stream.ts\n"
+            );
+            validate_playlist_syntax(&body)
+                .unwrap_or_else(|error| panic!("EXTINF:{extinf} must be accepted: {error}"));
+            let media = parse_media_playlist(&body).expect("playlist parses");
+            assert_eq!(media.segments.len(), 1);
+            assert_eq!(
+                media.segments[0].duration_ms, 0,
+                "EXTINF:{extinf} has no duration"
+            );
+        }
+    }
+
+    #[test]
+    fn fun45_extinf_beyond_target_duration_is_playable() {
+        // Players accept a segment a little longer than TARGETDURATION; the
+        // strict rounded check failed this list with `hls_invalid_playlist`.
+        let body = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.5,\nseg0.ts\n#EXTINF:6.4,\nseg1.ts\n#EXT-X-ENDLIST\n";
+        validate_playlist_syntax(body).expect("a slightly long segment is accepted");
+        let media = parse_media_playlist(body).expect("playlist parses");
+        assert_eq!(media.segments[0].duration_ms, 6500);
+    }
+
+    #[test]
+    fn fun45_huge_extinf_is_capped_before_it_can_overflow() {
+        assert_eq!(parse_extinf_duration("1e300,"), Some(HLS_MAX_EXTINF_MS));
+        assert_eq!(parse_extinf_duration("5.5,"), Some(5500));
+        assert_eq!(parse_extinf_duration("garbage,"), None);
+    }
+
+    #[test]
+    fn fun45_master_playlists_keep_the_strict_gate() {
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1280000\nlow.m3u8\n";
+        validate_playlist_syntax(master).expect("valid master passes");
+        let missing_header = "#EXT-X-STREAM-INF:BANDWIDTH=1280000\nlow.m3u8\n";
+        let error = validate_playlist_syntax(missing_header).expect_err("no #EXTM3U");
+        assert!(error.contains("hls_invalid_playlist"), "{error}");
+    }
+
+    #[test]
+    fn perf22_segment_count_and_uri_lengths_are_capped() {
+        let mut body = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:2\n");
+        for index in 0..=HLS_MAX_SEGMENTS {
+            body.push_str(&format!("#EXTINF:2,\ns{index}.ts\n"));
+        }
+        let error = parse_media_playlist(&body).expect_err("too many segments");
+        assert!(error.contains("hls_playlist_too_large"), "{error}");
+
+        let long_uri = "a".repeat(HLS_MAX_URI_BYTES + 1);
+        for body in [
+            format!("#EXTM3U\n#EXTINF:2,\n{long_uri}\n"),
+            format!("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"{long_uri}\"\n#EXTINF:2,\ns.ts\n"),
+            format!("#EXTM3U\n#EXT-X-MAP:URI=\"{long_uri}\"\n#EXTINF:2,\ns.m4s\n"),
+        ] {
+            let error = parse_media_playlist(&body).expect_err("URI too long");
+            assert!(error.contains("hls_playlist_too_large"), "{error}");
+        }
+    }
+
+    #[test]
+    fn perf22_key_is_shared_and_counted_per_segment() {
+        // One near-limit key URI in front of many segments: shared in memory,
+        // but each plan and database row stores its own copy, so it counts
+        // against the address budget once per segment.
+        let key_uri = "k".repeat(HLS_MAX_URI_BYTES);
+        let mut body = format!("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"{key_uri}\"\n");
+        for index in 0..2 {
+            body.push_str(&format!("#EXTINF:2,\ns{index}.ts\n"));
+        }
+        let media = parse_media_playlist(&body).expect("small list parses");
+        let (first, second) = (&media.segments[0], &media.segments[1]);
+        assert!(Arc::ptr_eq(
+            first.key.as_ref().expect("key"),
+            second.key.as_ref().expect("key")
+        ));
+
+        let segments_over_budget = HLS_MAX_SEGMENT_ADDRESS_BYTES / HLS_MAX_URI_BYTES + 1;
+        for index in 2..segments_over_budget {
+            body.push_str(&format!("#EXTINF:2,\ns{index}.ts\n"));
+        }
+        let error = parse_media_playlist(&body).expect_err("address budget exceeded");
+        assert!(error.contains("hls_playlist_too_large"), "{error}");
+    }
+
+    #[test]
+    fn fun46_discontinuity_numbering_starts_at_the_declared_sequence() {
+        let media = parse_media_playlist(
+            "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:11\n#EXT-X-DISCONTINUITY-SEQUENCE:3\n#EXTINF:2,\ns11.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:2,\ns12.ts\n",
+        )
+        .expect("playlist parses");
+        let numbering: Vec<_> = media
+            .segments
+            .iter()
+            .map(|segment| (segment.media_sequence, segment.discontinuity_sequence))
+            .collect();
+        assert_eq!(numbering, vec![(11, 3), (12, 4)]);
     }
 }

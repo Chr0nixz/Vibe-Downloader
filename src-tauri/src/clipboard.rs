@@ -62,12 +62,16 @@ async fn run_monitor(app: AppHandle) {
         let Some(state) = app.try_state::<AppState>() else {
             continue;
         };
+        if state.lifecycle.exit_committed() {
+            tracing::debug!("clipboard monitor exiting (shutdown requested)");
+            break;
+        }
+        // ARC-72: pause, do not end, during a revocable restart drain.
         if state
             .quit_requested
             .load(std::sync::atomic::Ordering::SeqCst)
         {
-            tracing::debug!("clipboard monitor exiting (shutdown requested)");
-            break;
+            continue;
         }
         let enabled = match db::clipboard_monitor_enabled(&state.pool).await {
             Ok(enabled) => enabled,

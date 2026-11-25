@@ -24,17 +24,24 @@ pub async fn browser_message_exists(pool: &SqlitePool, request_id: &str) -> Resu
 /// SEC-06: `browser_messages` is an unencrypted diagnostics table, so store a
 /// query-stripped URL — pre-signed URLs and query tokens never land on disk.
 /// Task creation itself consumes the full URL in memory before this point.
+///
+/// SEC-23: rejected handoffs are recorded too, and those are exactly the URLs
+/// that carried `user:pass@`, so the user name and password are dropped as
+/// well (`logging::sanitize_url` keeps scheme, host, port and path only).
+/// Anything that is not an http(s) URL is stored as a fixed placeholder:
+/// handoffs only accept http(s), and other input can be whatever the sender
+/// typed, e.g. `alice:s3cr3t@host` parses with `alice` as its scheme.
 fn sanitize_url_for_storage(url: &str) -> String {
     match reqwest::Url::parse(url.trim()) {
-        Ok(mut parsed) => {
-            parsed.set_query(None);
-            parsed.set_fragment(None);
-            parsed.to_string()
+        Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => {
+            crate::logging::sanitize_url(url)
         }
-        // Unparseable input is not a URL leak vector; keep it verbatim.
-        Err(_) => url.trim().to_string(),
+        _ => UNRECORDED_URL_PLACEHOLDER.to_string(),
     }
 }
+
+/// SEC-23: stored in place of a handoff URL that is not an http(s) URL.
+pub const UNRECORDED_URL_PLACEHOLDER: &str = "(URL not recorded)";
 
 pub async fn insert_browser_message(
     pool: &SqlitePool,

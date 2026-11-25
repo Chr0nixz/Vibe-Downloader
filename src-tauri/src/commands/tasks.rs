@@ -268,6 +268,10 @@ pub async fn update_torrent_seeding(
     state: tauri::State<'_, AppState>,
     input: UpdateTorrentSeedingInput,
 ) -> Result<Task, String> {
+    // ARC-74: take the task lock before the lifecycle gate, the order
+    // `Scheduler::start_task` uses; the inverse order could deadlock with a
+    // concurrent start of the same task.
+    let _guard = state.task_runtime_locks.lock(&input.task_id).await;
     let _lifecycle_guard = state.lifecycle_gate.lock().await;
     if state
         .quit_requested
@@ -275,7 +279,6 @@ pub async fn update_torrent_seeding(
     {
         return Err(crate::task_stop_pending_error());
     }
-    let _guard = state.task_runtime_locks.lock(&input.task_id).await;
     let _seeding_start = input.enabled.then(|| {
         state
             .engine_registry
@@ -684,6 +687,9 @@ pub(crate) async fn check_schedule_preemption(
     if !settings.schedule_download_window_enabled {
         resume_schedule_paused_tasks(Some(&app), &state.pool, Some(state.scheduler.clone()))
             .await?;
+        // ARC-71: tasks queued while the window was closed were never paused,
+        // so resuming finds nothing and does not dispatch them.
+        state.scheduler.dispatch_detached(app, state.pool.clone());
         return Ok(());
     }
 
@@ -722,6 +728,13 @@ pub(crate) async fn check_schedule_preemption(
         // Window just opened — resume tasks that were paused by schedule.
         resume_schedule_paused_tasks(Some(&app), &state.pool, Some(state.scheduler.clone()))
             .await?;
+        // ARC-71: tasks added while the window was closed stayed queued and
+        // were never paused, so the resume above does not dispatch them. The
+        // monitor re-checks at each window boundary and on its fallback tick;
+        // a dispatch with nothing eligible only reads one queue page.
+        state
+            .scheduler
+            .dispatch_detached(app.clone(), state.pool.clone());
     }
 
     Ok(())
@@ -733,7 +746,7 @@ pub(crate) fn spawn_schedule_window_monitor(app: AppHandle, _state: &AppState) {
     tauri::async_runtime::spawn(async move {
         loop {
             let state_ref = app.state::<AppState>();
-            if state_ref.quit_requested.load(Ordering::SeqCst) {
+            if state_ref.lifecycle.exit_committed() {
                 tracing::debug!("schedule window monitor exiting (shutdown requested)");
                 return;
             }
@@ -781,9 +794,14 @@ pub(crate) fn spawn_schedule_window_monitor(app: AppHandle, _state: &AppState) {
             }
 
             let state_ref = app.state::<AppState>();
-            if state_ref.quit_requested.load(Ordering::SeqCst) {
+            if state_ref.lifecycle.exit_committed() {
                 tracing::debug!("schedule window monitor exiting (shutdown requested)");
                 return;
+            }
+            // ARC-72: skip preemption while a revocable restart drain is
+            // pending; the next boundary or fallback tick re-checks it.
+            if state_ref.quit_requested.load(Ordering::SeqCst) {
+                continue;
             }
             if let Err(error) = check_schedule_preemption(app.clone(), state_ref).await {
                 tracing::warn!(error = %error, "schedule preemption check failed");
@@ -818,7 +836,12 @@ pub(crate) fn spawn_desktop_status_monitor(app: AppHandle) {
                 .load(std::sync::atomic::Ordering::SeqCst)
             {
                 crate::platform::set_transfer_activity(false);
-                return;
+                // ARC-72: a restart drain (e.g. the sleep completion action)
+                // may be revoked; keep monitoring once it returns to Running.
+                if state.lifecycle.exit_committed() {
+                    return;
+                }
+                continue;
             }
             match db::task_stats_snapshot(&state.pool).await {
                 Ok(snapshot) => {
@@ -857,9 +880,13 @@ pub(crate) fn spawn_request_diagnostics_cleanup(app: AppHandle) {
         loop {
             interval.tick().await;
             let state_ref = app.state::<AppState>();
-            if state_ref.quit_requested.load(Ordering::SeqCst) {
+            if state_ref.lifecycle.exit_committed() {
                 tracing::debug!("request diagnostics cleanup exiting (shutdown requested)");
                 break;
+            }
+            // ARC-72: pause, do not end, during a revocable restart drain.
+            if state_ref.quit_requested.load(Ordering::SeqCst) {
+                continue;
             }
             match db::prune_request_diagnostics(&state_ref.pool).await {
                 Ok(0) => {}
@@ -905,7 +932,7 @@ pub(crate) fn spawn_wal_checkpoint_monitor(app: AppHandle) {
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
         loop {
             let state_ref = app.state::<AppState>();
-            if state_ref.quit_requested.load(Ordering::SeqCst) {
+            if state_ref.lifecycle.exit_committed() {
                 tracing::debug!("wal checkpoint monitor exiting (shutdown requested)");
                 break;
             }
@@ -922,9 +949,13 @@ pub(crate) fn spawn_wal_checkpoint_monitor(app: AppHandle) {
             tokio::time::sleep(std::time::Duration::from_secs(interval_secs)).await;
 
             let state_ref = app.state::<AppState>();
-            if state_ref.quit_requested.load(Ordering::SeqCst) {
+            if state_ref.lifecycle.exit_committed() {
                 tracing::debug!("wal checkpoint monitor exiting (shutdown requested)");
                 break;
+            }
+            // ARC-72: pause, do not end, during a revocable restart drain.
+            if state_ref.quit_requested.load(Ordering::SeqCst) {
+                continue;
             }
             if let Err(error) = db::wal_checkpoint(&state_ref.pool).await {
                 tracing::warn!(error = %error, "periodic WAL checkpoint failed");
@@ -1135,21 +1166,21 @@ async fn restart_task_from_beginning(
     let global_proxy = state.engine_registry.proxy_config().await;
     let proxy_config =
         db::resolve_task_proxy_config(&state.pool, &task.id, &task.protocol, &global_proxy).await?;
-    let probe = engine
-        .probe(ProbeRequest {
-            uri: task.url.clone(),
-            source: None,
-            request_headers,
-            pool: Some(state.pool.clone()),
-            task_id: Some(task.id.clone()),
-            credentials,
-            proxy_config: Some(proxy_config),
-            app: None,
-            request_id: None,
-            cancel_token: None,
-            network_policy: db::task_network_policy(&state.pool, &task.id).await?,
-        })
-        .await?;
+    // FUN-45: a parser panic must not drop the command's reply.
+    let probe = crate::download::unwind_safe_probe(engine.probe(ProbeRequest {
+        uri: task.url.clone(),
+        source: None,
+        request_headers,
+        pool: Some(state.pool.clone()),
+        task_id: Some(task.id.clone()),
+        credentials,
+        proxy_config: Some(proxy_config),
+        app: None,
+        request_id: None,
+        cancel_token: None,
+        network_policy: db::task_network_policy(&state.pool, &task.id).await?,
+    }))
+    .await?;
     db::update_task_remote_metadata(
         &state.pool,
         &task.id,
@@ -1206,8 +1237,8 @@ fn task_error_code(task: &TaskRecord) -> Option<String> {
     AppErrorPayload::code_from_stored(task.error_code.as_deref(), task.error_message.as_deref())
 }
 
-pub(crate) async fn prepare_task_for_download(
-    app: &AppHandle,
+pub(crate) async fn prepare_task_for_download<T: crate::events::DownloadEventTarget + ?Sized>(
+    app: &T,
     pool: &sqlx::SqlitePool,
     engine_registry: &EngineRegistry,
     task: TaskRecord,
@@ -1227,7 +1258,6 @@ pub(crate) async fn prepare_task_for_download(
         || is_hls_protocol(&task.protocol)
         || is_dash_protocol(&task.protocol)
         || is_metalink_protocol(&task.protocol)
-        || is_sftp_protocol(&task.protocol)
     {
         db::ensure_task_segments(pool, &task).await?;
         return require_task(pool, &task.id).await;
@@ -1261,6 +1291,17 @@ pub(crate) async fn prepare_task_for_download(
         return Err(message);
     }
 
+    // ARC-78: SFTP needs the local temp-file gate above like HTTP and FTP:
+    // its workers reopen the temp file without truncation and continue at the
+    // recorded offsets, so a deleted or truncated file would otherwise publish
+    // zero-filled ranges as a completed download. The remote identity check
+    // runs inside the SFTP engine (ARC-42), and its multi-worker progress must
+    // not be inferred from the temp length, so it skips the probe and the
+    // single-segment progress adoption below.
+    if is_sftp_protocol(&task.protocol) {
+        return require_task(pool, &task.id).await;
+    }
+
     if temp_size > 0 {
         let uri = if matches!(task.protocol.as_str(), "http" | "https") {
             task.url.clone()
@@ -1272,21 +1313,21 @@ pub(crate) async fn prepare_task_for_download(
         let global_proxy = engine_registry.proxy_config().await;
         let proxy_config =
             db::resolve_task_proxy_config(pool, &task.id, &task.protocol, &global_proxy).await?;
-        let probe = engine
-            .probe(ProbeRequest {
-                uri,
-                source: None,
-                request_headers: request_headers.to_vec(),
-                pool: Some(pool.clone()),
-                task_id: Some(task.id.clone()),
-                credentials,
-                proxy_config: Some(proxy_config),
-                app: None,
-                request_id: None,
-                cancel_token: None,
-                network_policy: db::task_network_policy(pool, &task.id).await?,
-            })
-            .await?;
+        // FUN-45: a parser panic must not unwind through the caller.
+        let probe = crate::download::unwind_safe_probe(engine.probe(ProbeRequest {
+            uri,
+            source: None,
+            request_headers: request_headers.to_vec(),
+            pool: Some(pool.clone()),
+            task_id: Some(task.id.clone()),
+            credentials,
+            proxy_config: Some(proxy_config),
+            app: None,
+            request_id: None,
+            cancel_token: None,
+            network_policy: db::task_network_policy(pool, &task.id).await?,
+        }))
+        .await?;
         if let Some(message) = resume_mismatch_message(&task, &probe) {
             crate::state_machine::transition_task_with_input(
                 app,
@@ -1380,8 +1421,8 @@ fn is_sftp_protocol(protocol: &str) -> bool {
 // call sites like `super::is_torrent_url` unchanged.
 pub(crate) use crate::download::url_classify::{is_dash_url, is_metalink_url, is_torrent_url};
 
-async fn fail_task_and_segments(
-    app: &AppHandle,
+async fn fail_task_and_segments<T: crate::events::DownloadEventTarget + ?Sized>(
+    app: &T,
     pool: &sqlx::SqlitePool,
     task_id: &str,
     message: &str,
@@ -1431,10 +1472,25 @@ async fn tasks_from_records_with_files(
         .iter()
         .map(|record| record.id.clone())
         .collect::<Vec<_>>();
+    let completed_at_by_task_id = db::completed_at_for_tasks(pool, &task_ids).await?;
+    tasks_from_records_with_completion(pool, records, &completed_at_by_task_id).await
+}
+
+/// For list pages, whose row query already read `completed_at`: the task then
+/// reports the completion time of the same snapshot as its status, and the page
+/// costs one query less.
+async fn tasks_from_records_with_completion(
+    pool: &sqlx::SqlitePool,
+    records: Vec<TaskRecord>,
+    completed_at_by_task_id: &std::collections::HashMap<String, Option<String>>,
+) -> Result<Vec<Task>, String> {
+    let task_ids = records
+        .iter()
+        .map(|record| record.id.clone())
+        .collect::<Vec<_>>();
     let mut files_by_task_id = db::list_task_file_records_for_tasks(pool, &task_ids).await?;
     let mut checksums_by_task_id =
         db::list_task_checksum_records_for_tasks(pool, &task_ids).await?;
-    let completed_at_by_task_id = db::completed_at_for_tasks(pool, &task_ids).await?;
     Ok(records
         .into_iter()
         .map(|record| {

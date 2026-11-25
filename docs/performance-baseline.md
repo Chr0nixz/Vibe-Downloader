@@ -123,7 +123,7 @@ await window.__TAURI__.seedScaleTasks(
 
 1. 在固定窗口尺寸和缩放率下连续滚动 10 秒。
 2. 记录平均 FPS、最低 FPS、long task、React commit 和 heap delta。
-3. 分别测试普通列表、Queue Center、Attention Center 和打开详情面板的布局。
+3. 分别测试普通列表、Queue Center、Recovery Center 和打开详情面板的布局。
 
 ### 5.5 长时间运行
 

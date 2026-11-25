@@ -29,7 +29,9 @@ use super::{
     ProbeRequest, CONTROL_PLANE_MAX_BYTES, READ_IDLE_TIMEOUT,
 };
 use crate::download::error::engine_error;
+use crate::download::media_check;
 use crate::download::retry::RetryPolicy;
+use crate::download::xml_text::{self, XmlText};
 use crate::{
     db,
     events::{emit_task_updated_record, DbWriteGate, TaskProgressEmitGate},
@@ -53,6 +55,56 @@ const DASH_SEGMENT_RETRIES: i32 = 2;
 /// what the manifest can *declare*. 100k segments is well past any real VOD
 /// asset (at 2s each that is over 55 hours).
 const DASH_MAX_SEGMENTS_PER_REPRESENTATION: i64 = 100_000;
+/// PERF-22: longest segment URL accepted. Signed CDN URLs run to a few KiB.
+const DASH_MAX_URL_BYTES: usize = 8 * 1024;
+/// PERF-22: URL bytes one Representation's plan may hold. The segment cap
+/// alone did not bound memory: a 1 MiB template times 100 000 segments is
+/// about 100 GiB of URLs, allocated before any request.
+const DASH_MAX_PLAN_ADDRESS_BYTES: usize = 64 * 1024 * 1024;
+/// Allowance for the staging path each plan also stores.
+const DASH_PLAN_PATH_BYTES: usize = 128;
+
+/// PERF-22: running URL budget for one Representation's plan, checked as each
+/// URL is resolved so an oversized template fails after one allocation.
+#[derive(Default)]
+struct PlanBudget {
+    used: usize,
+}
+
+fn dash_mpd_too_large(detail: &str) -> String {
+    engine_error(
+        "dash_mpd_too_large",
+        format!("The DASH manifest is too large to process safely: {detail}."),
+        false,
+    )
+}
+
+/// PERF-22: an inherited template or BaseURL is copied into every
+/// Representation that uses it, so its length is bounded at parse time.
+fn reject_long_address(value: &str) -> Result<(), String> {
+    if value.len() > DASH_MAX_URL_BYTES {
+        return Err(dash_mpd_too_large("a template or BaseURL is too long"));
+    }
+    Ok(())
+}
+
+impl PlanBudget {
+    fn admit(&mut self, url: &str) -> Result<(), String> {
+        if url.len() > DASH_MAX_URL_BYTES {
+            return Err(dash_mpd_too_large("a segment URL is too long"));
+        }
+        self.used = self
+            .used
+            .saturating_add(url.len())
+            .saturating_add(DASH_PLAN_PATH_BYTES);
+        if self.used > DASH_MAX_PLAN_ADDRESS_BYTES {
+            return Err(dash_mpd_too_large(
+                "its segment addresses exceed the size budget",
+            ));
+        }
+        Ok(())
+    }
+}
 const TRACK_KIND_VIDEO: &str = "video";
 const TRACK_KIND_AUDIO: &str = "audio";
 const TRACK_KIND_SUBTITLE: &str = "subtitle";
@@ -243,6 +295,9 @@ struct ParsedMpd {
 #[derive(Debug, Clone)]
 struct ParsedPeriod {
     adaptation_sets: Vec<ParsedAdaptationSet>,
+    /// `Period@duration`, else `MPD@mediaPresentationDuration`. FUN-42: the
+    /// remux output check compares each track against it.
+    duration_seconds: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -263,6 +318,67 @@ struct ParsedRepresentation {
     width: Option<i64>,
     height: Option<i64>,
     segment_source: SegmentSource,
+    /// FUN-50: absolute base URL resolved through every enclosing BaseURL;
+    /// `None` when no level declares one and the MPD URL is the base.
+    base_url: Option<String>,
+}
+
+/// FUN-50: SegmentTemplate attributes as declared at one level. A
+/// Representation inherits each attribute from its AdaptationSet, which
+/// inherits from its Period, and the lower level wins per attribute.
+#[derive(Debug, Clone, Default)]
+struct TemplateAttrs {
+    media: Option<String>,
+    initialization: Option<String>,
+    start_number: Option<i64>,
+    timescale: Option<i64>,
+    duration: Option<i64>,
+}
+
+impl TemplateAttrs {
+    fn from_event(event: &quick_xml::events::BytesStart<'_>) -> Result<Self, String> {
+        let number = |name: &str| attr_value(event, name).and_then(|v| v.parse::<i64>().ok());
+        let attrs = Self {
+            media: attr_value(event, "media"),
+            initialization: attr_value(event, "initialization"),
+            start_number: number("startNumber"),
+            timescale: number("timescale"),
+            duration: number("duration"),
+        };
+        for value in [&attrs.media, &attrs.initialization].into_iter().flatten() {
+            reject_long_address(value)?;
+        }
+        Ok(attrs)
+    }
+
+    fn refined_by(&self, child: &Self) -> Self {
+        Self {
+            media: child.media.clone().or_else(|| self.media.clone()),
+            initialization: child
+                .initialization
+                .clone()
+                .or_else(|| self.initialization.clone()),
+            start_number: child.start_number.or(self.start_number),
+            timescale: child.timescale.or(self.timescale),
+            duration: child.duration.or(self.duration),
+        }
+    }
+}
+
+/// FUN-50: MPD levels that carry inheritable BaseURL and SegmentTemplate.
+const LEVEL_MPD: usize = 0;
+const LEVEL_PERIOD: usize = 1;
+const LEVEL_ADAPTATION_SET: usize = 2;
+const LEVEL_REPRESENTATION: usize = 3;
+
+fn mpd_level(element: &str) -> Option<usize> {
+    match element {
+        "mpd" => Some(LEVEL_MPD),
+        "period" => Some(LEVEL_PERIOD),
+        "adaptationset" => Some(LEVEL_ADAPTATION_SET),
+        "representation" => Some(LEVEL_REPRESENTATION),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -460,8 +576,13 @@ fn template_segment_count(
 }
 
 fn parse_dash_manifest(manifest_url: &str, text: &str) -> Result<ParsedMpd, String> {
+    // FUN-43: no `trim_text`; element text is assembled by `XmlText`, which
+    // trims the whole value instead of each fragment around an entity.
     let mut reader = Reader::from_str(text);
-    reader.config_mut().trim_text(true);
+    // FUN-50: `<Representation id="low"/>` is a complete Representation when
+    // it inherits its template; expanding empty elements into Start + End lets
+    // one code path see it instead of a separate `Empty` arm that dropped it.
+    reader.config_mut().expand_empty_elements = true;
     let mut buf = Vec::new();
 
     let mut mpd_duration_seconds: Option<f64> = None;
@@ -475,7 +596,12 @@ fn parse_dash_manifest(manifest_url: &str, text: &str) -> Result<ParsedMpd, Stri
     let mut current_adaptation: Option<ParsedAdaptationSet> = None;
     let mut current_representation: Option<ParsedRepresentation> = None;
     let mut segment_list_state: Option<SegmentListState> = None;
-    let mut current_base_url: Option<String> = None;
+    // FUN-50: the first BaseURL and the SegmentTemplate declared at each
+    // level, indexed by `LEVEL_*`; entering a level clears it and below.
+    let mut base_urls: [Option<String>; 4] = Default::default();
+    let mut templates: [Option<TemplateAttrs>; 4] = Default::default();
+    let mut representation_declares_segment_base = false;
+    let mut base_url_text: Option<XmlText> = None;
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -510,17 +636,23 @@ fn parse_dash_manifest(manifest_url: &str, text: &str) -> Result<ParsedMpd, Stri
                         }
                     }
                     "period" => {
+                        base_urls[LEVEL_PERIOD..].fill(None);
+                        templates[LEVEL_PERIOD..].fill(None);
                         if let Some(d) = attr_value(&event, "duration") {
                             current_period_duration_seconds = parse_iso8601_duration(&d);
                         }
                         periods.push(ParsedPeriod {
                             adaptation_sets: Vec::new(),
+                            duration_seconds: current_period_duration_seconds
+                                .or(mpd_duration_seconds),
                         });
                     }
                     "segmenttimeline" => {
                         has_segment_timeline = true;
                     }
                     "adaptationset" => {
+                        base_urls[LEVEL_ADAPTATION_SET..].fill(None);
+                        templates[LEVEL_ADAPTATION_SET..].fill(None);
                         let content_type = attr_value(&event, "contentType");
                         let mime_type = attr_value(&event, "mimeType");
                         let language = attr_value(&event, "lang");
@@ -557,38 +689,17 @@ fn parse_dash_manifest(manifest_url: &str, text: &str) -> Result<ParsedMpd, Stri
                                 initialization_range: None,
                                 media_range: None,
                             },
+                            base_url: None,
                         });
                         segment_list_state = None;
-                        current_base_url = None;
+                        base_urls[LEVEL_REPRESENTATION] = None;
+                        templates[LEVEL_REPRESENTATION] = None;
+                        representation_declares_segment_base = false;
                     }
                     "segmenttemplate" => {
-                        let media_template = attr_value(&event, "media").unwrap_or_default();
-                        let initialization = attr_value(&event, "initialization");
-                        reject_unsupported_segment_template(
-                            &media_template,
-                            initialization.as_deref(),
-                        )?;
-                        let start_number = attr_value(&event, "startNumber")
-                            .and_then(|v| v.parse::<i64>().ok())
-                            .unwrap_or(1);
-                        let timescale = attr_value(&event, "timescale")
-                            .and_then(|v| v.parse::<i64>().ok())
-                            .unwrap_or(1);
-                        let duration =
-                            attr_value(&event, "duration").and_then(|v| v.parse::<i64>().ok());
-                        if let Some(rep) = current_representation.as_mut() {
-                            // Compute segment count from period duration.
-                            let period_seconds =
-                                current_period_duration_seconds.or(mpd_duration_seconds);
-                            let segment_count =
-                                template_segment_count(duration, timescale, period_seconds)?;
-                            rep.segment_source = SegmentSource::Template {
-                                media_template,
-                                initialization,
-                                start_number,
-                                duration,
-                                segment_count,
-                            };
+                        // Parent level is the stack top: this element is pushed below.
+                        if let Some(level) = element_stack.last().and_then(|p| mpd_level(p)) {
+                            templates[level] = Some(TemplateAttrs::from_event(&event)?);
                         }
                     }
                     "segmentlist" => {
@@ -611,8 +722,10 @@ fn parse_dash_manifest(manifest_url: &str, text: &str) -> Result<ParsedMpd, Stri
                         }
                     }
                     "segmentbase" => {
-                        // Default SegmentBase has no attributes here; Initialization
-                        // child element carries the byte range.
+                        // The Initialization child carries the byte range.
+                        if element_stack.last().is_some_and(|p| p == "representation") {
+                            representation_declares_segment_base = true;
+                        }
                     }
                     "initialization" => {
                         if let Some(state) = segment_list_state.as_mut() {
@@ -622,82 +735,44 @@ fn parse_dash_manifest(manifest_url: &str, text: &str) -> Result<ParsedMpd, Stri
                         }
                     }
                     "baseurl" => {
-                        // BaseURL content is captured in Text event below.
+                        // Text, CDATA and entity events fill this until </BaseURL>.
+                        base_url_text = Some(XmlText::default());
                     }
                     _ => {}
                 }
                 element_stack.push(name);
             }
-            Ok(Event::Empty(event)) => {
-                let name = local_name(event.name().as_ref());
-                match name.as_str() {
-                    "contentprotection" => {
-                        return Err(engine_error(
-                            "dash_drm_unsupported",
-                            "Protected DASH tracks are not supported.",
-                            false,
-                        ))
-                    }
-                    "role" => {
-                        if let Some(adapt) = current_adaptation.as_mut() {
-                            adapt.role = attr_value(&event, "value").or_else(|| adapt.role.clone());
-                        }
-                    }
-
-                    "segmenturl" => {
-                        if let Some(state) = segment_list_state.as_mut() {
-                            absorb_segment_url_event(state, &event);
-                        }
-                    }
-                    "initialization" => {
-                        if segment_list_state.is_some() {
-                            if let Some(state) = segment_list_state.as_mut() {
-                                absorb_list_initialization_event(state, &event);
-                            }
-                        } else {
-                            absorb_base_initialization_event(&mut current_representation, &event);
-                        }
-                    }
-                    "segmenttemplate" => {
-                        let media_template = attr_value(&event, "media").unwrap_or_default();
-                        let initialization = attr_value(&event, "initialization");
-                        reject_unsupported_segment_template(
-                            &media_template,
-                            initialization.as_deref(),
-                        )?;
-                        let start_number = attr_value(&event, "startNumber")
-                            .and_then(|v| v.parse::<i64>().ok())
-                            .unwrap_or(1);
-                        let timescale = attr_value(&event, "timescale")
-                            .and_then(|v| v.parse::<i64>().ok())
-                            .unwrap_or(1);
-                        let duration =
-                            attr_value(&event, "duration").and_then(|v| v.parse::<i64>().ok());
-                        if let Some(rep) = current_representation.as_mut() {
-                            let period_seconds =
-                                current_period_duration_seconds.or(mpd_duration_seconds);
-                            let segment_count =
-                                template_segment_count(duration, timescale, period_seconds)?;
-                            rep.segment_source = SegmentSource::Template {
-                                media_template,
-                                initialization,
-                                start_number,
-                                duration,
-                                segment_count,
-                            };
-                        }
-                    }
-                    _ => {}
+            Ok(Event::Text(text)) => {
+                if let Some(buffer) = base_url_text.as_mut() {
+                    buffer.push_text(&text);
                 }
             }
-            Ok(Event::Text(text)) if element_stack.last().is_some_and(|name| name == "baseurl") => {
-                if let Ok(value) = text.decode().map(|value| value.into_owned()) {
-                    current_base_url = Some(value);
+            Ok(Event::CData(cdata)) => {
+                if let Some(buffer) = base_url_text.as_mut() {
+                    buffer.push_cdata(&cdata);
+                }
+            }
+            Ok(Event::GeneralRef(reference)) => {
+                if let Some(buffer) = base_url_text.as_mut() {
+                    buffer.push_reference(&reference);
                 }
             }
             Ok(Event::End(event)) => {
                 let name = local_name(event.name().as_ref());
                 match name.as_str() {
+                    "baseurl" => {
+                        // The parent sits below </BaseURL> on the stack. Only the
+                        // first BaseURL of a level is used; later ones are CDN
+                        // alternates this engine does not rotate through.
+                        let level = element_stack.iter().rev().nth(1).and_then(|p| mpd_level(p));
+                        if let (Some(buffer), Some(level)) = (base_url_text.take(), level) {
+                            let value = buffer.finish();
+                            reject_long_address(&value)?;
+                            if base_urls[level].is_none() && !value.is_empty() {
+                                base_urls[level] = Some(value);
+                            }
+                        }
+                    }
                     "adaptationset" => {
                         if let Some(adapt) = current_adaptation.take() {
                             if let Some(period) = periods.last_mut() {
@@ -707,25 +782,44 @@ fn parse_dash_manifest(manifest_url: &str, text: &str) -> Result<ParsedMpd, Stri
                     }
                     "representation" => {
                         if let Some(mut rep) = current_representation.take() {
-                            // If a SegmentList was open, fold its collected
-                            // state into the representation's segment source.
+                            rep.base_url = effective_base_url(manifest_url, &base_urls)?;
+                            // FUN-50: attributes inherited Period → AdaptationSet →
+                            // Representation, the lower level winning.
+                            let template = templates
+                                .iter()
+                                .flatten()
+                                .fold(None::<TemplateAttrs>, |inherited, level| {
+                                    Some(match inherited {
+                                        Some(parent) => parent.refined_by(level),
+                                        None => level.clone(),
+                                    })
+                                })
+                                .filter(|template| template.media.is_some());
+                            // A Representation's own SegmentBase is more specific than
+                            // a template it would only inherit.
+                            let own_segment_base = representation_declares_segment_base
+                                && templates[LEVEL_REPRESENTATION].is_none();
                             if let Some(state) = segment_list_state.take() {
                                 rep.segment_source =
                                     finalize_segment_list(state, rep.segment_source);
-                            } else if let Some(base) = current_base_url.take() {
-                                // SegmentBase with BaseURL.
-                                if let SegmentSource::Base {
-                                    initialization_range,
-                                    media_range,
-                                    ..
-                                } = &rep.segment_source
-                                {
-                                    rep.segment_source = SegmentSource::Base {
-                                        base_url: base,
-                                        initialization_range: initialization_range.clone(),
-                                        media_range: media_range.clone(),
-                                    };
-                                }
+                            } else if let (Some(template), false) = (template, own_segment_base) {
+                                let period_seconds =
+                                    current_period_duration_seconds.or(mpd_duration_seconds);
+                                rep.segment_source =
+                                    template_segment_source(&template, &rep, period_seconds)?;
+                            } else if let SegmentSource::Base {
+                                initialization_range,
+                                media_range,
+                                ..
+                            } = &rep.segment_source
+                            {
+                                // SegmentBase, or no segment information at all: the
+                                // Representation is the single resource at its BaseURL.
+                                rep.segment_source = SegmentSource::Base {
+                                    base_url: rep.base_url.clone().unwrap_or_default(),
+                                    initialization_range: initialization_range.clone(),
+                                    media_range: media_range.clone(),
+                                };
                             }
                             if let Some(adapt) = current_adaptation.as_mut() {
                                 adapt.representations.push(rep);
@@ -782,8 +876,100 @@ fn parse_dash_manifest(manifest_url: &str, text: &str) -> Result<ParsedMpd, Stri
         ));
     }
 
-    let _ = manifest_url; // retained for future relative-URL resolution at parse time
     Ok(ParsedMpd { periods })
+}
+
+/// FUN-50: a Representation's base URL resolved through every enclosing
+/// BaseURL (MPD → Period → AdaptationSet → Representation), each relative to
+/// the level above and the outermost to the MPD URL. `None` when no level
+/// declares one.
+fn effective_base_url(
+    manifest_url: &str,
+    levels: &[Option<String>],
+) -> Result<Option<String>, String> {
+    let invalid = || {
+        engine_error(
+            "dash_invalid_manifest",
+            "A BaseURL in the DASH MPD is not a valid URL.",
+            false,
+        )
+    };
+    let mut resolved: Option<reqwest::Url> = None;
+    for value in levels.iter().flatten() {
+        let parent = match resolved.take() {
+            Some(url) => url,
+            None => reqwest::Url::parse(manifest_url).map_err(|_| invalid())?,
+        };
+        resolved = Some(parent.join(value).map_err(|_| invalid())?);
+    }
+    Ok(resolved.map(String::from))
+}
+
+/// FUN-50: builds a Representation's template source from the attributes it
+/// inherited. `$RepresentationID$` and `$Bandwidth$` are fixed per
+/// Representation and are substituted here: an AdaptationSet-level template
+/// shared by several Representations depends on them.
+fn template_segment_source(
+    template: &TemplateAttrs,
+    rep: &ParsedRepresentation,
+    period_seconds: Option<f64>,
+) -> Result<SegmentSource, String> {
+    let media_template = substitute_representation_vars(
+        template.media.as_deref().unwrap_or_default(),
+        &rep.id,
+        rep.bandwidth,
+    );
+    let initialization = template
+        .initialization
+        .as_deref()
+        .map(|init| substitute_representation_vars(init, &rep.id, rep.bandwidth));
+    reject_unsupported_segment_template(&media_template, initialization.as_deref())?;
+    let timescale = template.timescale.unwrap_or(1);
+    let segment_count = template_segment_count(template.duration, timescale, period_seconds)?;
+    Ok(SegmentSource::Template {
+        media_template,
+        initialization,
+        start_number: template.start_number.unwrap_or(1),
+        duration: template.duration,
+        segment_count,
+    })
+}
+
+/// Replaces `$RepresentationID$`, `$Bandwidth$` and `$Bandwidth%0Nd$`. Any
+/// other identifier is left for `$Number$` expansion or rejection. An ID
+/// containing `$` is not substituted, so the template is rejected rather than
+/// re-parsed with injected identifiers.
+fn substitute_representation_vars(template: &str, id: &str, bandwidth: i64) -> String {
+    let mut out = String::with_capacity(template.len() + id.len());
+    let mut rest = template;
+    while let Some(dollar) = rest.find('$') {
+        let after = &rest[dollar + 1..];
+        let Some(end) = after.find('$') else {
+            break;
+        };
+        let token = &after[..end];
+        out.push_str(&rest[..dollar]);
+        let padded_bandwidth = token
+            .strip_prefix("Bandwidth%0")
+            .and_then(|digits| digits.strip_suffix('d'))
+            .and_then(|digits| digits.parse::<usize>().ok())
+            .filter(|width| (1..=9).contains(width));
+        match token {
+            "RepresentationID" if !id.contains('$') => out.push_str(id),
+            "Bandwidth" => out.push_str(&bandwidth.to_string()),
+            _ => match padded_bandwidth {
+                Some(width) => out.push_str(&format!("{bandwidth:0width$}")),
+                None => {
+                    out.push('$');
+                    out.push_str(token);
+                    out.push('$');
+                }
+            },
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// FUN-12/FUN-24: only `$Number$` (optionally printf-width-padded, e.g.
@@ -1077,8 +1263,14 @@ fn build_segment_plans(
     // representation: init + N segments for Template/List, or the BaseURL
     // for SegmentBase). With thousands of segments this dominated parse
     // cost; we now reuse the parsed `Url` and call `.join()` per segment.
-    let parsed_base = reqwest::Url::parse(manifest_url)
-        .map_err(|e| format!("Could not parse DASH manifest URL '{manifest_url}': {e}"))?;
+    // FUN-50: relative segment URLs resolve against the inherited BaseURL.
+    let base = rep.base_url.as_deref().unwrap_or(manifest_url);
+    let parsed_base = reqwest::Url::parse(base).map_err(|e| {
+        format!(
+            "Could not parse DASH base URL '{}': {e}",
+            sanitize_url(base)
+        )
+    })?;
     // ARC-22: bound the allocation before building any plan. Template counts are
     // already rejected at parse time; SegmentList length is only bounded by
     // CONTROL_PLANE_MAX_BYTES, which still permits on the order of a million
@@ -1106,6 +1298,7 @@ fn build_segment_plans(
             false,
         ));
     }
+    let mut budget = PlanBudget::default();
     match &rep.segment_source {
         SegmentSource::Template {
             media_template,
@@ -1133,6 +1326,7 @@ fn build_segment_plans(
             // Optional initialization segment.
             if let Some(init_rel) = initialization {
                 let init_uri = resolve_url_with_base(&parsed_base, init_rel)?;
+                budget.admit(&init_uri)?;
                 let init_local = staging_dir.join(format!("init_{track_kind}.mp4"));
                 plans.push(DashSegmentPlan {
                     id: Uuid::new_v4().to_string(),
@@ -1160,6 +1354,7 @@ fn build_segment_plans(
                     )
                 })?;
                 let resolved = resolve_url_with_base(&parsed_base, &media_url)?;
+                budget.admit(&resolved)?;
                 let local_path = staging_dir.join(format!("seg_{track_kind}_{i}.m4s"));
                 plans.push(DashSegmentPlan {
                     id: Uuid::new_v4().to_string(),
@@ -1183,6 +1378,7 @@ fn build_segment_plans(
             let mut plans = Vec::new();
             if let Some(init_rel) = initialization {
                 let init_uri = resolve_url_with_base(&parsed_base, init_rel)?;
+                budget.admit(&init_uri)?;
                 let init_local = staging_dir.join(format!("init_{track_kind}.mp4"));
                 plans.push(DashSegmentPlan {
                     id: Uuid::new_v4().to_string(),
@@ -1198,6 +1394,7 @@ fn build_segment_plans(
             }
             for (i, seg) in segments.iter().enumerate() {
                 let resolved = resolve_url_with_base(&parsed_base, &seg.uri)?;
+                budget.admit(&resolved)?;
                 let local_path = staging_dir.join(format!("seg_{track_kind}_{i}.m4s"));
                 plans.push(DashSegmentPlan {
                     id: Uuid::new_v4().to_string(),
@@ -1223,7 +1420,28 @@ fn build_segment_plans(
             initialization_range,
             media_range,
         } => {
+            // FUN-50: without SegmentTemplate or SegmentList the Representation
+            // is the single resource at its BaseURL. No BaseURL (the old code
+            // then downloaded the MPD itself as media) or a directory URL is
+            // not an address, so the probe rejects the manifest.
+            let no_addressing = || {
+                engine_error(
+                    "dash_invalid_manifest",
+                    format!(
+                        "DASH Representation `{}` has no segment addressing: no SegmentTemplate, SegmentList, or media BaseURL.",
+                        rep.id
+                    ),
+                    false,
+                )
+            };
+            if base_url.is_empty() {
+                return Err(no_addressing());
+            }
             let resolved_base = resolve_url_with_base(&parsed_base, base_url)?;
+            budget.admit(&resolved_base)?;
+            if reqwest::Url::parse(&resolved_base).is_ok_and(|url| url.path().ends_with('/')) {
+                return Err(no_addressing());
+            }
             let mut plans = Vec::new();
             if let Some(init_range) = initialization_range {
                 let init_local = staging_dir.join(format!("init_{track_kind}.mp4"));
@@ -1506,6 +1724,13 @@ async fn run_dash_download(engine: DashEngine, context: DownloadContext) -> Resu
     }
 
     progress_gate.flush(&app);
+    // Multi-Period MPDs are rejected at parse time, so the first Period spans
+    // the presentation.
+    let presentation_seconds = parsed
+        .periods
+        .first()
+        .and_then(|period| period.duration_seconds)
+        .filter(|seconds| seconds.is_finite() && *seconds > 0.0);
     finalize_dash_task(
         &app,
         &pool,
@@ -1514,6 +1739,7 @@ async fn run_dash_download(engine: DashEngine, context: DownloadContext) -> Resu
         &temp_path,
         &final_path,
         downloaded_total,
+        presentation_seconds,
         &ffmpeg,
         &cancel_token,
     )
@@ -1611,6 +1837,13 @@ async fn download_dash_segments(
                 // remaining workers; returning Err drives the failure state.
                 workers.abort_all();
                 progress_gate.flush(app);
+                // FUN-47: a refused body keeps its own code, so the task says
+                // the server sent something other than media.
+                if AppErrorPayload::code_from_stored(None, Some(&error)).as_deref()
+                    == Some("dash_segment_invalid")
+                {
+                    return Err(error);
+                }
                 return Err(engine_error(
                     "dash_segment_failed",
                     format!("DASH segment download failed: {error}"),
@@ -1825,7 +2058,55 @@ async fn download_dash_segment_once(
         .flush()
         .await
         .map_err(|e| format!("Could not flush DASH segment to disk: {e}"))?;
+    drop(writer);
+    validate_dash_segment_body(plan).await?;
     Ok(downloaded)
+}
+
+/// FUN-47: a 2xx response is not proof of media. Error pages are rejected for
+/// every audio/video segment; a segment fetched as a whole resource must also
+/// start with a known container and, for ISO BMFF, consist of whole boxes. A
+/// byte range may start mid-box, so only the markup check applies to it.
+/// Recoverable: an error page is often transient, and the segment retry loop
+/// re-fetches it before the task fails with the segments kept on disk.
+async fn validate_dash_segment_body(plan: &DashSegmentPlan) -> Result<(), String> {
+    if plan.track_kind == TRACK_KIND_SUBTITLE {
+        // WebVTT is text; `merge_webvtt` validates it during finalization.
+        return Ok(());
+    }
+    let path = Path::new(&plan.local_path);
+    let invalid = |reason: &str| {
+        engine_error(
+            "dash_segment_invalid",
+            format!(
+                "DASH {} segment {} is not media: {reason}.",
+                plan.track_kind, plan.segment_index
+            ),
+            true,
+        )
+    };
+    let head = media_check::read_head(path)
+        .await
+        .map_err(|e| format!("Could not read DASH segment: {e}"))?;
+    if media_check::looks_like_markup(&head) {
+        return Err(invalid("the server returned an HTML or XML page"));
+    }
+    if plan.byte_range.is_some() {
+        return Ok(());
+    }
+    match media_check::sniff_container(&head) {
+        Some(media_check::MediaContainer::IsoBmff) => {
+            let whole_boxes = media_check::iso_bmff_tiles_exactly(path)
+                .await
+                .map_err(|e| format!("Could not read DASH segment: {e}"))?;
+            if !whole_boxes {
+                return Err(invalid("its MP4 box structure is broken or truncated"));
+            }
+        }
+        Some(_) => {}
+        None => return Err(invalid("no MP4, WebM, or MPEG-TS data was found")),
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1910,6 +2191,7 @@ async fn finalize_dash_task(
     temp_path: &Path,
     final_path: &Path,
     downloaded_total: i64,
+    presentation_seconds: Option<f64>,
     ffmpeg: &Path,
     cancel_token: &tokio_util::sync::CancellationToken,
 ) -> Result<(), String> {
@@ -1920,31 +2202,24 @@ async fn finalize_dash_task(
     if !still_active || cancel_token.is_cancelled() {
         return Err("Download canceled.".to_string());
     }
-    // Generate ffconcat files for selected tracks.
+    // Ordered by segment index, so an init segment (-1) comes first.
     let segments = db::list_dash_segments(pool, &task.id).await?;
-    let video_segments: Vec<_> = segments
-        .iter()
-        .filter(|s| s.track_kind == TRACK_KIND_VIDEO && s.status == SegmentStatus::Completed)
-        .collect();
-    let audio_segments: Vec<_> = segments
-        .iter()
-        .filter(|s| s.track_kind == TRACK_KIND_AUDIO && s.status == SegmentStatus::Completed)
-        .collect();
-    let subtitle_segments: Vec<_> = segments
-        .iter()
-        .filter(|s| s.track_kind == TRACK_KIND_SUBTITLE && s.status == SegmentStatus::Completed)
-        .collect();
+    let completed = |kind: &str| -> Vec<&db::DashSegmentRecord> {
+        segments
+            .iter()
+            .filter(|s| s.track_kind == kind && s.status == SegmentStatus::Completed)
+            .collect()
+    };
+    let video_segments = completed(TRACK_KIND_VIDEO);
+    let audio_segments = completed(TRACK_KIND_AUDIO);
+    let subtitle_segments = completed(TRACK_KIND_SUBTITLE);
 
-    let video_concat = if !video_segments.is_empty() {
-        Some(write_ffconcat(staging_dir, TRACK_KIND_VIDEO, &video_segments).await?)
-    } else {
-        None
-    };
-    let audio_concat = if !audio_segments.is_empty() {
-        Some(write_ffconcat(staging_dir, TRACK_KIND_AUDIO, &audio_segments).await?)
-    } else {
-        None
-    };
+    let video_input =
+        prepare_dash_track_input(staging_dir, TRACK_KIND_VIDEO, &video_segments, cancel_token)
+            .await?;
+    let audio_input =
+        prepare_dash_track_input(staging_dir, TRACK_KIND_AUDIO, &audio_segments, cancel_token)
+            .await?;
     let subtitle_concat = if !subtitle_segments.is_empty() {
         let files = subtitle_segments
             .iter()
@@ -1962,7 +2237,7 @@ async fn finalize_dash_task(
         None
     };
 
-    if video_concat.is_none() && audio_concat.is_none() {
+    if video_input.is_none() && audio_input.is_none() {
         return Err(engine_error(
             "dash_empty_output",
             "DASH download completed without producing any media segments.",
@@ -1986,21 +2261,68 @@ async fn finalize_dash_task(
         .and_then(|state| state.selected_subtitle_representation_id.as_ref())
         .and_then(|id| catalog.iter().find(|track| &track.id == id))
         .and_then(|track| track.language.as_deref());
-    run_ffmpeg_remux(
+    let remuxed = run_ffmpeg_remux(
         ffmpeg,
-        video_concat.as_deref(),
-        audio_concat.as_deref(),
+        video_input.as_ref().map(|input| input.path.as_path()),
+        audio_input.as_ref().map(|input| input.path.as_path()),
         subtitle_concat.as_deref(),
         audio_language,
         subtitle_language,
         temp_path,
         cancel_token,
     )
-    .await?;
+    .await;
+    // Joined tracks are rebuilt from the segments on the next attempt; drop
+    // them either way so a kept staging folder does not hold the media twice.
+    for input in [&video_input, &audio_input].into_iter().flatten() {
+        if input.joined {
+            let _ = fs::remove_file(&input.path).await;
+        }
+    }
+    remuxed?;
 
     if cancel_token.is_cancelled() {
         let _ = fs::remove_file(temp_path).await;
         return Err("Download canceled.".to_string());
+    }
+    // FUN-42 / FUN-47: ffmpeg exits 0 after a demuxer gives up on an input,
+    // so the output is checked before publication deletes the staging copy.
+    let input_media_bytes = [&video_input, &audio_input]
+        .into_iter()
+        .flatten()
+        .map(|input| input.media_bytes)
+        .sum::<u64>();
+    let track_seconds = presentation_seconds
+        .map(|seconds| {
+            [
+                video_input
+                    .as_ref()
+                    .map(|_| (media_check::HANDLER_VIDEO, seconds)),
+                audio_input
+                    .as_ref()
+                    .map(|_| (media_check::HANDLER_AUDIO, seconds)),
+            ]
+            .into_iter()
+            .flatten()
+            .collect()
+        })
+        .unwrap_or_default();
+    if let Err(detail) = media_check::check_remux_output(
+        temp_path,
+        media_check::OutputExpectation {
+            input_media_bytes: Some(input_media_bytes),
+            expected_seconds: None,
+            track_seconds,
+        },
+    )
+    .await
+    {
+        let _ = fs::remove_file(temp_path).await;
+        return Err(engine_error(
+            "dash_output_incomplete",
+            format!("ffmpeg produced an incomplete DASH file ({detail}). The downloaded segments were kept."),
+            false,
+        ));
     }
     let still_active = db::get_task_record(pool, &task.id)
         .await?
@@ -2036,6 +2358,112 @@ async fn finalize_dash_task(
     Ok(())
 }
 
+/// FUN-42: the ffmpeg input built for one DASH track.
+struct DashTrackInput {
+    path: PathBuf,
+    /// Downloaded media bytes behind the input, for the output check.
+    media_bytes: u64,
+    /// True for a byte-joined copy that can be rebuilt from staging.
+    joined: bool,
+}
+
+/// FUN-42: builds the ffmpeg input for one track from its completed segments.
+///
+/// A track with an initialization segment is one stream the packager cut into
+/// pieces (`styp/moof/mdat` fragments, or byte ranges of a single file). The
+/// concat demuxer opens every listed file as a standalone presentation, so a
+/// fragment without its `moov` ends the input and ffmpeg still exits 0 with an
+/// empty MP4. Such tracks are joined byte for byte behind their init segment,
+/// which restores the stream the packager split. Segments that each start a
+/// complete presentation (`ftyp` or an EBML header, including a SegmentBase
+/// file that already holds its init bytes) stay on the concat demuxer, and
+/// their redundant init segment is left out.
+async fn prepare_dash_track_input(
+    staging_dir: &Path,
+    track_kind: &str,
+    segments: &[&db::DashSegmentRecord],
+    cancel_token: &tokio_util::sync::CancellationToken,
+) -> Result<Option<DashTrackInput>, String> {
+    let init = segments.iter().find(|s| s.segment_index < 0).copied();
+    let media: Vec<&db::DashSegmentRecord> = segments
+        .iter()
+        .filter(|s| s.segment_index >= 0)
+        .copied()
+        .collect();
+    let Some(first) = media.first() else {
+        return Ok(None);
+    };
+    let media_head = media_check::read_head(Path::new(&first.local_path))
+        .await
+        .map_err(|e| format!("Could not read DASH segment: {e}"))?;
+    let Some(init) = init.filter(|_| !media_check::starts_self_contained(&media_head)) else {
+        let path = write_ffconcat(staging_dir, track_kind, &media).await?;
+        let media_bytes = media
+            .iter()
+            .map(|segment| u64::try_from(segment.downloaded_bytes).unwrap_or(0))
+            .sum();
+        return Ok(Some(DashTrackInput {
+            path,
+            media_bytes,
+            joined: false,
+        }));
+    };
+    let init_head = media_check::read_head(Path::new(&init.local_path))
+        .await
+        .map_err(|e| format!("Could not read DASH init segment: {e}"))?;
+    let extension = match media_check::sniff_container(&init_head) {
+        Some(media_check::MediaContainer::Matroska) => "webm",
+        Some(media_check::MediaContainer::MpegTs) => "ts",
+        _ => "mp4",
+    };
+    let path = staging_dir.join(format!("{track_kind}.joined.{extension}"));
+    let parts = std::iter::once(init).chain(media.iter().copied());
+    match join_segment_files(&path, parts, cancel_token).await {
+        Ok(media_bytes) => Ok(Some(DashTrackInput {
+            path,
+            media_bytes,
+            joined: true,
+        })),
+        Err(error) => {
+            let _ = fs::remove_file(&path).await;
+            Err(error)
+        }
+    }
+}
+
+async fn join_segment_files<'a>(
+    path: &Path,
+    parts: impl Iterator<Item = &'a db::DashSegmentRecord>,
+    cancel_token: &tokio_util::sync::CancellationToken,
+) -> Result<u64, String> {
+    let file = fs::File::create(path).await.map_err(|e| {
+        AppErrorPayload::disk_write_failed(format!("Could not create joined DASH track: {e}"))
+            .command_error()
+    })?;
+    let mut writer = BufWriter::with_capacity(1024 * 1024, file);
+    let mut total = 0_u64;
+    for part in parts {
+        if cancel_token.is_cancelled() {
+            return Err("Download canceled.".to_string());
+        }
+        let mut reader = fs::File::open(&part.local_path)
+            .await
+            .map_err(|e| format!("Could not read DASH segment {}: {e}", part.segment_index))?;
+        let copied = tokio::io::copy(&mut reader, &mut writer)
+            .await
+            .map_err(|e| {
+                AppErrorPayload::disk_write_failed(format!("Could not join DASH segments: {e}"))
+                    .command_error()
+            })?;
+        total = total.saturating_add(copied);
+    }
+    writer.flush().await.map_err(|e| {
+        AppErrorPayload::disk_write_failed(format!("Could not flush joined DASH track: {e}"))
+            .command_error()
+    })?;
+    Ok(total)
+}
+
 async fn write_ffconcat(
     staging_dir: &Path,
     track_kind: &str,
@@ -2060,9 +2488,9 @@ async fn write_ffconcat(
 #[allow(clippy::too_many_arguments)]
 async fn run_ffmpeg_remux(
     ffmpeg: &Path,
-    video_concat: Option<&Path>,
-    audio_concat: Option<&Path>,
-    subtitle_concat: Option<&Path>,
+    video_input: Option<&Path>,
+    audio_input: Option<&Path>,
+    subtitle_input: Option<&Path>,
     audio_language: Option<&str>,
     subtitle_language: Option<&str>,
     output: &Path,
@@ -2074,9 +2502,9 @@ async fn run_ffmpeg_remux(
             .map_err(|e| format!("Could not reset DASH MP4 output: {e}"))?;
     }
     let mut command = Command::new(ffmpeg);
-    if let Some(dir) = video_concat
-        .or(audio_concat)
-        .or(subtitle_concat)
+    if let Some(dir) = video_input
+        .or(audio_input)
+        .or(subtitle_input)
         .and_then(Path::parent)
     {
         command.current_dir(dir);
@@ -2087,7 +2515,7 @@ async fn run_ffmpeg_remux(
         .arg("-loglevel")
         .arg("error");
     // Working directory = staging dir so ffconcat relative paths resolve.
-    if let Some(video) = video_concat {
+    if let Some(video) = video_input {
         if let Some(dir) = video.parent() {
             command.current_dir(dir);
         }
@@ -2095,30 +2523,30 @@ async fn run_ffmpeg_remux(
             .arg("-i")
             .arg(video.file_name().unwrap_or(video.as_os_str()));
     }
-    if let Some(audio) = audio_concat {
+    if let Some(audio) = audio_input {
         command
             .arg("-i")
             .arg(audio.file_name().unwrap_or(audio.as_os_str()));
     }
-    if let Some(subtitle) = subtitle_concat {
+    if let Some(subtitle) = subtitle_input {
         command
             .arg("-i")
             .arg(subtitle.file_name().unwrap_or(subtitle.as_os_str()));
     }
-    if video_concat.is_some() {
+    if video_input.is_some() {
         command.arg("-map").arg("0:v:0");
     }
-    if audio_concat.is_some() {
-        command.arg("-map").arg(if video_concat.is_some() {
+    if audio_input.is_some() {
+        command.arg("-map").arg(if video_input.is_some() {
             "1:a:0"
         } else {
             "0:a:0"
         });
     }
-    if subtitle_concat.is_some() {
-        let index = if video_concat.is_some() && audio_concat.is_some() {
+    if subtitle_input.is_some() {
+        let index = if video_input.is_some() && audio_input.is_some() {
             2
-        } else if video_concat.is_some() || audio_concat.is_some() {
+        } else if video_input.is_some() || audio_input.is_some() {
             1
         } else {
             0
@@ -2244,12 +2672,10 @@ fn apply_forwarded_headers(
     crate::download::http::apply_forwarded_headers(request, headers)
 }
 
+/// FUN-43: attribute values are unescaped, so a signed template such as
+/// `media="seg-$Number$.m4s?a=1&amp;b=2"` is requested as `?a=1&b=2`.
 fn attr_value(event: &quick_xml::events::BytesStart<'_>, name: &str) -> Option<String> {
-    event
-        .attributes()
-        .flatten()
-        .find(|attr| local_name(attr.key.as_ref()).eq_ignore_ascii_case(name))
-        .map(|attr| String::from_utf8_lossy(attr.value.as_ref()).to_string())
+    xml_text::find_attribute(event, name)
 }
 
 fn local_name(name: &[u8]) -> String {
@@ -2560,6 +2986,7 @@ mod tests {
                     oversized
                 ],
             },
+            base_url: None,
         };
         let error = build_segment_plans(
             "https://example.com/list.mpd",
@@ -2928,6 +3355,254 @@ mod tests {
     }
 
     #[test]
+    fn fun43_entities_in_templates_and_base_urls_are_unescaped() {
+        // quick-xml reports `&amp;` as a separate event and leaves attribute
+        // values escaped: templates went out with a literal `&amp;` (403 on
+        // signed CDNs) and a BaseURL kept only the text after its last entity.
+        let template_mpd = r#"
+            <MPD type="static" mediaPresentationDuration="PT4S">
+              <Period>
+                <AdaptationSet mimeType="video/mp4" contentType="video">
+                  <Representation id="v0" bandwidth="500000">
+                    <SegmentTemplate media="seg-$Number$.m4s?Policy=p&amp;Signature=s&#38;Key-Pair-Id=k"
+                        initialization="init.m4s?Policy=p&amp;Signature=s" startNumber="1" duration="2" timescale="1" />
+                  </Representation>
+                </AdaptationSet>
+              </Period>
+            </MPD>
+        "#;
+        let parsed = parse_dash_manifest("https://cdn.example/v/manifest.mpd", template_mpd)
+            .expect("manifest parses");
+        let (video, _) = select_tracks(&parsed).expect("tracks selected");
+        let plans = build_segment_plans(
+            "https://cdn.example/v/manifest.mpd",
+            Path::new("/tmp/staging"),
+            "task-fun43",
+            TRACK_KIND_VIDEO,
+            &video.expect("video track"),
+        )
+        .expect("plans built");
+        assert_eq!(
+            plans[0].uri,
+            "https://cdn.example/v/init.m4s?Policy=p&Signature=s"
+        );
+        assert_eq!(
+            plans[1].uri,
+            "https://cdn.example/v/seg-1.m4s?Policy=p&Signature=s&Key-Pair-Id=k"
+        );
+
+        let base_mpd = r#"
+            <MPD type="static" mediaPresentationDuration="PT4S">
+              <Period>
+                <AdaptationSet mimeType="video/mp4" contentType="video">
+                  <Representation id="v0" bandwidth="500000">
+                    <BaseURL>
+                      video.mp4?token=a&amp;expires=1&#x26;sig=b
+                    </BaseURL>
+                    <SegmentBase><Initialization range="0-999" /></SegmentBase>
+                  </Representation>
+                </AdaptationSet>
+              </Period>
+            </MPD>
+        "#;
+        let parsed = parse_dash_manifest("https://cdn.example/v/manifest.mpd", base_mpd)
+            .expect("manifest parses");
+        let (video, _) = select_tracks(&parsed).expect("tracks selected");
+        match &video.expect("video track").segment_source {
+            SegmentSource::Base { base_url, .. } => {
+                assert_eq!(
+                    base_url,
+                    "https://cdn.example/v/video.mp4?token=a&expires=1&sig=b"
+                );
+            }
+            other => panic!("expected SegmentSource::Base, got {other:?}"),
+        }
+    }
+
+    fn video_plans(manifest_url: &str, mpd: &str) -> Result<Vec<DashSegmentPlan>, String> {
+        let parsed = parse_dash_manifest(manifest_url, mpd)?;
+        let (video, _) = select_tracks(&parsed)?;
+        build_segment_plans(
+            manifest_url,
+            Path::new("/tmp/staging"),
+            "task-fun50",
+            TRACK_KIND_VIDEO,
+            &video.expect("video track"),
+        )
+    }
+
+    #[test]
+    fn fun50_base_urls_resolve_through_every_level() {
+        let mpd = r#"
+            <MPD type="static" mediaPresentationDuration="PT4S">
+              <BaseURL>https://cdn.example/content/</BaseURL>
+              <Period>
+                <BaseURL>movie/</BaseURL>
+                <AdaptationSet mimeType="video/mp4" contentType="video">
+                  <BaseURL>video/</BaseURL>
+                  <Representation id="v720" bandwidth="500000">
+                    <BaseURL>720p/</BaseURL>
+                    <BaseURL>https://backup.example/ignored/</BaseURL>
+                    <SegmentTemplate media="seg-$Number$.m4s" initialization="init.mp4" duration="2" timescale="1" />
+                  </Representation>
+                </AdaptationSet>
+              </Period>
+            </MPD>
+        "#;
+        let plans =
+            video_plans("https://origin.example/manifests/movie.mpd", mpd).expect("plans built");
+        assert_eq!(
+            plans[0].uri,
+            "https://cdn.example/content/movie/video/720p/init.mp4"
+        );
+        assert_eq!(
+            plans[1].uri,
+            "https://cdn.example/content/movie/video/720p/seg-1.m4s"
+        );
+    }
+
+    #[test]
+    fn fun50_adaptation_set_template_is_inherited_per_representation() {
+        let mpd = r#"
+            <MPD type="static" mediaPresentationDuration="PT6S">
+              <Period>
+                <AdaptationSet mimeType="video/mp4" contentType="video">
+                  <SegmentTemplate media="$RepresentationID$/seg-$Number%03d$.m4s?bw=$Bandwidth$"
+                      initialization="$RepresentationID$/init.mp4" duration="2" timescale="1" startNumber="0" />
+                  <Representation id="low" bandwidth="300000" />
+                  <Representation id="high" bandwidth="900000">
+                    <SegmentTemplate duration="3" />
+                  </Representation>
+                </AdaptationSet>
+              </Period>
+            </MPD>
+        "#;
+        let plans = video_plans("https://cdn.example/v/manifest.mpd", mpd).expect("plans built");
+        // `high` wins on bandwidth and overrides only the duration.
+        assert_eq!(plans.len(), 1 + 2, "init plus 6s / 3s segments");
+        assert_eq!(plans[0].uri, "https://cdn.example/v/high/init.mp4");
+        assert_eq!(
+            plans[1].uri,
+            "https://cdn.example/v/high/seg-000.m4s?bw=900000"
+        );
+        assert_eq!(
+            plans[2].uri,
+            "https://cdn.example/v/high/seg-001.m4s?bw=900000"
+        );
+        // The self-closing `low` Representation used to vanish from the parse.
+        let parsed = parse_dash_manifest("https://cdn.example/v/manifest.mpd", mpd)
+            .expect("manifest parses");
+        let low = select_representation_by_id(&parsed, Some("low"), TRACK_KIND_VIDEO)
+            .expect("lookup")
+            .expect("`low` is catalogued");
+        let low_plans = build_segment_plans(
+            "https://cdn.example/v/manifest.mpd",
+            Path::new("/tmp/staging"),
+            "task-fun50",
+            TRACK_KIND_VIDEO,
+            &low,
+        )
+        .expect("low plans");
+        assert_eq!(low_plans.len(), 1 + 3, "init plus 6s / 2s segments");
+        assert_eq!(
+            low_plans[1].uri,
+            "https://cdn.example/v/low/seg-000.m4s?bw=300000"
+        );
+    }
+
+    #[test]
+    fn fun50_representation_without_addressing_is_rejected_at_probe() {
+        // The old code fell back to an empty SegmentBase URL, joined it onto
+        // the MPD URL and downloaded the manifest as media.
+        let no_addressing = r#"
+            <MPD type="static" mediaPresentationDuration="PT4S">
+              <Period>
+                <AdaptationSet mimeType="video/mp4" contentType="video">
+                  <Representation id="v0" bandwidth="500000" />
+                </AdaptationSet>
+              </Period>
+            </MPD>
+        "#;
+        let parsed = parse_dash_manifest("https://cdn.example/v/manifest.mpd", no_addressing)
+            .expect("manifest parses");
+        let error = validate_track_catalog(&parsed, "https://cdn.example/v/manifest.mpd")
+            .expect_err("no addressing is rejected at probe");
+        assert!(error.contains("dash_invalid_manifest"), "{error}");
+
+        let directory_only = no_addressing.replace(
+            r#"<Representation id="v0" bandwidth="500000" />"#,
+            r#"<Representation id="v0" bandwidth="500000"><BaseURL>video/</BaseURL></Representation>"#,
+        );
+        let error = video_plans("https://cdn.example/v/manifest.mpd", &directory_only)
+            .expect_err("a directory is not a media resource");
+        assert!(error.contains("dash_invalid_manifest"), "{error}");
+
+        // Spec: without segment information the Representation is the single
+        // resource at its BaseURL, here declared one level up.
+        let single_file = no_addressing.replace(
+            r#"<AdaptationSet mimeType="video/mp4" contentType="video">"#,
+            r#"<AdaptationSet mimeType="video/mp4" contentType="video"><BaseURL>movie.mp4</BaseURL>"#,
+        );
+        let plans = video_plans("https://cdn.example/v/manifest.mpd", &single_file)
+            .expect("single-file representation");
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].uri, "https://cdn.example/v/movie.mp4");
+        assert!(
+            plans[0].byte_range.is_none(),
+            "the whole resource is fetched"
+        );
+    }
+
+    #[test]
+    fn fun50_representation_vars_are_substituted_safely() {
+        assert_eq!(
+            substitute_representation_vars(
+                "$RepresentationID$/$Number$-$Bandwidth%08d$",
+                "a1",
+                64_000
+            ),
+            "a1/$Number$-00064000"
+        );
+        assert_eq!(
+            substitute_representation_vars("$RepresentationID$/x", "evil$Time$", 1),
+            "$RepresentationID$/x",
+            "an ID with `$` is not substituted, so the template is rejected"
+        );
+    }
+
+    #[test]
+    fn perf22_long_templates_and_url_volume_are_rejected() {
+        let mpd = |media: &str, duration: &str| {
+            format!(
+                r#"<MPD type="static" mediaPresentationDuration="{duration}">
+                  <Period><AdaptationSet mimeType="video/mp4" contentType="video">
+                    <SegmentTemplate media="{media}" duration="1" timescale="1" />
+                    <Representation id="v0" bandwidth="1" />
+                  </AdaptationSet></Period></MPD>"#
+            )
+        };
+        // An over-long template is refused before any Representation copies it.
+        let long = format!("{}$Number$.m4s", "a".repeat(DASH_MAX_URL_BYTES));
+        let error = parse_dash_manifest("https://cdn.example/m.mpd", &mpd(&long, "PT10S"))
+            .expect_err("template too long");
+        assert!(error.contains("dash_mpd_too_large"), "{error}");
+
+        // Each URL is within the cap, but 100 000 of them are ~700 MiB.
+        let near_limit = format!("{}$Number$.m4s", "a".repeat(7 * 1024));
+        let error = video_plans("https://cdn.example/m.mpd", &mpd(&near_limit, "PT100000S"))
+            .expect_err("plan budget exceeded");
+        assert!(error.contains("dash_mpd_too_large"), "{error}");
+
+        // An ordinary template at the segment cap still plans.
+        let plans = video_plans(
+            "https://cdn.example/m.mpd",
+            &mpd("seg-$Number$.m4s", "PT100000S"),
+        )
+        .expect("normal long VOD plans");
+        assert_eq!(plans.len(), 100_000);
+    }
+
+    #[test]
     fn parses_segment_base() {
         let mpd = r#"
             <MPD type="static" mediaPresentationDuration="PT10S">
@@ -2953,7 +3628,8 @@ mod tests {
                 initialization_range,
                 ..
             } => {
-                assert_eq!(base_url, "video.mp4");
+                // FUN-50: stored resolved against the MPD URL.
+                assert_eq!(base_url, "https://example.com/video.mp4");
                 let init = initialization_range.as_ref().expect("init range");
                 assert_eq!(init.start, 0);
                 assert_eq!(init.length, 1024);

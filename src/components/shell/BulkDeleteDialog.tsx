@@ -10,6 +10,8 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { formatBytes } from "@/lib/utils";
+import { useSettingsStore } from "@/stores/settings-store";
 import type { Task } from "@/types/task";
 
 const MAX_VISIBLE_NAMES = 6;
@@ -33,13 +35,23 @@ export function BulkDeleteDialog({
   onDelete: () => void;
 }) {
   const { t } = useTranslation();
+  // The backend treats an unreadable setting as on, so the copy does too.
+  const deleteToTrash = useSettingsStore((s) => s.settings?.deleteToTrash ?? true);
 
   const visibleNames = tasks.slice(0, MAX_VISIBLE_NAMES);
   const remainingCount = tasks.length - MAX_VISIBLE_NAMES;
+  // Finished files honour the trash setting; unfinished downloads never do, so
+  // the two costs are stated separately instead of one blanket "permanently".
+  let finishedBytes = 0;
+  let unfinishedBytes = 0;
+  for (const task of tasks) {
+    if (task.status === "completed") finishedBytes += task.downloadedBytes;
+    else unfinishedBytes += task.downloadedBytes;
+  }
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent>
+      <DialogContent role="alertdialog">
         <DialogHeader>
           <DialogTitle>{t("deleteDialog.bulkFilesTitle", { count: tasks.length })}</DialogTitle>
         </DialogHeader>
@@ -63,6 +75,18 @@ export function BulkDeleteDialog({
                 </li>
               ) : null}
             </ul>
+          ) : null}
+          {finishedBytes > 0 ? (
+            <p className={deleteToTrash ? "text-sm text-text-secondary" : "text-sm text-text-primary"}>
+              {t(deleteToTrash ? "deleteDialog.bulkFinishedTrash" : "deleteDialog.bulkFinishedPermanent", {
+                bytes: formatBytes(finishedBytes),
+              })}
+            </p>
+          ) : null}
+          {unfinishedBytes > 0 ? (
+            <p className="text-sm text-text-primary">
+              {t("deleteDialog.bulkPartialPermanent", { bytes: formatBytes(unfinishedBytes) })}
+            </p>
           ) : null}
         </DialogBody>
         <DialogFooter>

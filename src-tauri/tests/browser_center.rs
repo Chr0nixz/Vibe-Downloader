@@ -88,6 +88,64 @@ async fn handoff_history_returns_recent_window_and_totals() {
     pool.close().await;
 }
 
+/// SEC-23: a handoff rejected for carrying `user:pass@` is still recorded,
+/// and the record must not keep the credentials. Input that is not an
+/// http(s) URL is stored as a fixed placeholder rather than verbatim.
+#[tokio::test]
+async fn sec23_recorded_handoff_urls_never_keep_credentials() {
+    let (_guard, pool) = common::test_pool("browser-center-sec23").await;
+    let cases = [
+        (
+            "req-userinfo",
+            "https://alice:s3cr%40t@example.com:8443/a.bin?sig=abc#frag",
+            "https://example.com:8443/a.bin",
+        ),
+        (
+            "req-user-only",
+            "http://alice@example.com/b.bin",
+            "http://example.com/b.bin",
+        ),
+        (
+            "req-no-scheme",
+            "alice:s3cr3t@example.com/c.bin",
+            db::UNRECORDED_URL_PLACEHOLDER,
+        ),
+        (
+            "req-unparseable",
+            "//alice:s3cr3t@",
+            db::UNRECORDED_URL_PLACEHOLDER,
+        ),
+    ];
+    for (request_id, url, _) in cases {
+        db::insert_browser_message(
+            &pool,
+            request_id,
+            BrowserKind::Chrome,
+            url,
+            "failed",
+            Some("Browser handoff URLs must not contain embedded credentials."),
+        )
+        .await
+        .expect("insert rejected handoff");
+    }
+
+    let stored = db::recent_browser_messages(&pool, 20)
+        .await
+        .expect("history window");
+    for (request_id, _, expected) in cases {
+        let row = stored
+            .iter()
+            .find(|row| row.request_id == request_id)
+            .expect("recorded row");
+        assert_eq!(row.url, expected, "{request_id}");
+        for secret in ["alice", "s3cr"] {
+            assert!(!row.url.contains(secret), "{request_id}: {}", row.url);
+        }
+    }
+
+    pool.close().await;
+}
+
 #[tokio::test]
 async fn handoff_history_skips_rows_with_unknown_browser_kinds() {
     let (_guard, pool) = common::test_pool("browser-center-history-unknown").await;

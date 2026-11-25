@@ -9,6 +9,9 @@ import { applyCapturePermissions, resolveExtensionIdentity } from "./release-con
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const sourceDir = path.join(root, "browser", "extension-core", "src");
 const manifestTemplatePath = path.join(root, "browser", "extension-core", "manifest.template.json");
+const { sharedFiles } = JSON.parse(
+  await readFile(path.join(root, "browser", "extension-core", "package-files.json"), "utf8"),
+);
 const distDir = path.join(root, "browser", "dist");
 const packageJson = JSON.parse(await readFile(path.join(root, "package.json"), "utf8"));
 const identity = resolveExtensionIdentity(process.env, "dev");
@@ -110,16 +113,8 @@ for (const variant of variants) {
       .replaceAll("__VIBE_BROWSER_KIND__", variant.browserKind)
       .replaceAll("__VIBE_EXPERIMENTAL_CAPTURE__", experimentalCapture ? "true" : "false"),
   );
-  for (const file of [
-    "logger.js",
-    "capture-policy.js",
-    "popup.html",
-    "popup.js",
-    "popup.css",
-    "options.html",
-    "options.js",
-    "options.css",
-  ]) {
+  // FUN-56: the in-app export reads the same list, so the two packagers cannot drift.
+  for (const file of sharedFiles) {
     await copyFile(path.join(sourceDir, file), path.join(target, file));
   }
   await cp(path.join(sourceDir, "_locales"), path.join(target, "_locales"), { recursive: true });

@@ -67,12 +67,10 @@ const CONCERN_BY_CODE: Record<string, RecoveryConcern> = {
   disk_write_failed: "disk",
   // A name clash at the save path is fixed by the same moves as a full disk
   // (another name or folder). Its backend category is "other", which would
-  // file it under the catch-all now that the Attention Center groups by
-  // concern too.
+  // file it under the catch-all.
   final_path_conflict: "disk",
   // The restart-class codes name their concern outright. Without these a task
-  // with no failure category fell through to "other", so the same task sat
-  // under "Source" in the Attention Center and the catch-all here.
+  // with no failure category fell through to "other" and sat in the catch-all.
   remote_changed: "remoteChanged",
   resume_unavailable: "resume",
   resume_mismatch: "resume",
@@ -92,8 +90,8 @@ export function recoveryConcern(task: Task): RecoveryConcern {
     return CONCERN_BY_CATEGORY[task.failureCategory];
   }
 
-  // Fall back to the recovery actions the error carries, mirroring the
-  // Attention Center's two-stage classification.
+  // Fall back to the recovery actions the error carries: a task with neither a
+  // mapped code nor a category still names what the user has to do.
   const actions = task.recoveryActions.length > 0 ? task.recoveryActions : recoveryActionsForError(task.errorMessage);
   if (actions.includes("manage_sftp_host_keys")) return "auth";
   if (actions.includes("free_disk_space") || actions.includes("choose_another_folder")) return "disk";

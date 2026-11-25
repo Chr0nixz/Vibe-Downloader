@@ -201,7 +201,7 @@ export const TaskContextMenu = memo(function TaskContextMenu({
           <MenuItem
             icon={Trash2}
             label={t("deleteDialog.confirm")}
-            shortcut="Del"
+            shortcut={formatShortcutForDocument("Del")}
             destructive
             onSelect={() => onDelete(task)}
           />
@@ -209,7 +209,7 @@ export const TaskContextMenu = memo(function TaskContextMenu({
             <MenuItem
               icon={Trash2}
               label={t("deleteDialog.deleteFilesToo")}
-              shortcut="Shift+Del"
+              shortcut={formatShortcutForDocument("Shift+Del")}
               destructive
               onSelect={() => onDeleteFiles(task)}
             />

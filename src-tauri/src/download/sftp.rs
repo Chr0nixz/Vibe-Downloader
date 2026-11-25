@@ -14,7 +14,7 @@ use std::{
 use russh::{
     client::{self, AuthResult, Config, Handle, Handler},
     keys::{
-        ssh_key::{HashAlg, PrivateKey, PublicKey},
+        ssh_key::{Algorithm, HashAlg, PrivateKey, PublicKey},
         PrivateKeyWithHashAlg,
     },
 };
@@ -43,9 +43,7 @@ use crate::{
         SftpDirectoryProbe, TaskKind, TaskProgressPayload, TaskRecord, TaskSegmentRecord,
         TaskStatus,
     },
-    proxy::{
-        proxy_connect_error, socks5_connect, AppProxyMode, ResolvedProxyConfig, SharedProxyConfig,
-    },
+    proxy::{proxy_connect_error, socks5_connect, ResolvedProxyConfig, SharedProxyConfig},
 };
 
 const PROTOCOL_SFTP: &str = "sftp";
@@ -1492,13 +1490,7 @@ async fn connect_sftp_with_policy(
             true,
         ));
     }
-    if matches!(proxy_config.mode, AppProxyMode::Custom) && !proxy_config.is_custom_socks5() {
-        return Err(engine_error(
-            "sftp_proxy_unsupported",
-            "SFTP tasks only support SOCKS5 custom proxies.",
-            true,
-        ));
-    }
+    crate::proxy::ensure_socket_proxy_supported(proxy_config, "sftp_proxy_unsupported", "SFTP")?;
     // SEC-12: SFTP control connections bypass reqwest, so the client-level
     // SSRF layers never see them. Full authority pre-flight before connecting.
     let authority = reqwest::Url::parse(&crate::download::network_policy::format_authority_url(
@@ -1576,99 +1568,126 @@ async fn connect_sftp_with_policy(
             !error.contains("sftp_host_key_changed")
         },
     );
-    // ARC-26: race the retry loop against the budget and the token.
-    let connect_outcome = match cancel_token {
+    // ARC-26 + ARC-76: one budget covers the connect retries, the SSH
+    // handshake, authentication, the session channel and the SFTP subsystem.
+    // Only the connect retries were bounded before, so a server that went
+    // silent during authentication held the task (and a pause) indefinitely.
+    let establish = async {
+        let mut handle = connect_future.await?;
+        authenticate_sftp(&mut handle, target).await?;
+        open_sftp_subsystem(handle).await
+    };
+    let budget = super::remote_control_timeout(SFTP_CONNECT_BUDGET);
+    let timed_out = || {
+        engine_error(
+            "sftp_connect_timeout",
+            format!(
+                "The SFTP server did not complete the connection within {} seconds.",
+                budget.as_secs()
+            ),
+            true,
+        )
+    };
+    match cancel_token {
         Some(token) => {
             tokio::select! {
-                outcome = tokio::time::timeout(SFTP_CONNECT_BUDGET, connect_future) => outcome
-                    .unwrap_or_else(|_| Err(engine_error(
-                        "sftp_connect_timeout",
-                        "The SFTP server did not complete the connection within 30 seconds.",
-                        true,
-                    ))),
+                outcome = tokio::time::timeout(budget, establish) => {
+                    outcome.unwrap_or_else(|_| Err(timed_out()))
+                }
                 _ = token.cancelled() => Err("Download canceled.".to_string()),
             }
         }
-        None => tokio::time::timeout(SFTP_CONNECT_BUDGET, connect_future)
+        None => tokio::time::timeout(budget, establish)
             .await
-            .unwrap_or_else(|_| {
-                Err(engine_error(
-                    "sftp_connect_timeout",
-                    "The SFTP server did not complete the connection within 30 seconds.",
-                    true,
-                ))
-            }),
-    };
+            .unwrap_or_else(|_| Err(timed_out())),
+    }
+}
 
-    let mut handle = connect_outcome?;
+/// FUN-53: read a private key in any format OpenSSH users commonly hold:
+/// OpenSSH, PKCS#1 (`BEGIN RSA PRIVATE KEY`), PKCS#8 (plain or encrypted),
+/// legacy encrypted PEM and PuTTY. Only the OpenSSH format was accepted
+/// before, so a traditional PEM key failed as a generic authentication error.
+fn load_sftp_private_key(data: &str, passphrase: Option<&str>) -> Result<PrivateKey, String> {
+    let passphrase = passphrase.filter(|value| !value.is_empty());
+    russh::keys::decode_secret_key(data, passphrase).map_err(|error| {
+        engine_error(
+            "sftp_private_key_invalid",
+            format!(
+                "The SSH private key could not be read (unsupported format or wrong passphrase): {error}"
+            ),
+            false,
+        )
+    })
+}
 
+/// FUN-53: the signature hash for public-key authentication. RSA with no
+/// hash means `ssh-rsa` (SHA-1), which OpenSSH refuses by default since 8.8.
+/// Use the best `rsa-sha2-*` the server lists in `server-sig-algs`; when it
+/// sends no list, `rsa-sha2-256` (supported since OpenSSH 7.2) is the safe
+/// default. SHA-1 is used only when the server lists `ssh-rsa` alone.
+/// Other key types carry their own algorithm and take no hash.
+fn sftp_signature_hash(
+    key_algorithm: &Algorithm,
+    server_best_rsa_hash: Option<Option<HashAlg>>,
+) -> Option<HashAlg> {
+    if !matches!(key_algorithm, Algorithm::Rsa { .. }) {
+        return None;
+    }
+    match server_best_rsa_hash {
+        Some(advertised) => advertised,
+        None => Some(HashAlg::Sha256),
+    }
+}
+
+async fn authenticate_sftp(
+    handle: &mut Handle<SftpHostKeyHandler>,
+    target: &SftpTarget,
+) -> Result<(), String> {
     // Try public key authentication first if a private key was provided.
-    let mut authenticated = false;
-    if let Some(key_pem) = target.private_key_data.as_deref() {
-        let ssh_key_result = PrivateKey::from_openssh(key_pem);
-        match ssh_key_result {
-            Ok(mut key) => {
-                if key.is_encrypted() {
-                    let passphrase = target.private_key_passphrase.as_deref().unwrap_or("");
-                    match key.decrypt(passphrase) {
-                        Ok(decrypted) => key = decrypted,
-                        Err(e) => {
-                            return Err(engine_error(
-                                "sftp_auth_failed",
-                                format!("Failed to decrypt SSH private key: {e}"),
-                                true,
-                            ));
-                        }
-                    }
-                }
-                let key_with_hash = PrivateKeyWithHashAlg::new(Arc::new(key), None);
-                match handle
-                    .authenticate_publickey(target.username.clone(), key_with_hash)
-                    .await
-                {
-                    Ok(AuthResult::Success) => {
-                        authenticated = true;
-                    }
-                    Ok(AuthResult::Failure { .. }) => {
-                        tracing::debug!("SFTP public key auth failed, falling back to password");
-                    }
-                    Err(e) => {
-                        tracing::debug!(error = %e, "SFTP public key auth error, falling back to password");
-                    }
-                }
+    if let Some(key_data) = target.private_key_data.as_deref() {
+        let key = load_sftp_private_key(key_data, target.private_key_passphrase.as_deref())?;
+        let server_best = if matches!(key.algorithm(), Algorithm::Rsa { .. }) {
+            handle.best_supported_rsa_hash().await.ok().flatten()
+        } else {
+            None
+        };
+        let hash = sftp_signature_hash(&key.algorithm(), server_best);
+        let key_with_hash = PrivateKeyWithHashAlg::new(Arc::new(key), hash);
+        match handle
+            .authenticate_publickey(target.username.clone(), key_with_hash)
+            .await
+        {
+            Ok(AuthResult::Success) => return Ok(()),
+            Ok(AuthResult::Failure { .. }) => {
+                tracing::debug!("SFTP public key auth failed, falling back to password");
             }
             Err(e) => {
-                return Err(engine_error(
-                    "sftp_auth_failed",
-                    format!("Failed to parse SSH private key: {e}"),
-                    true,
-                ));
+                tracing::debug!(error = %e, "SFTP public key auth error, falling back to password");
             }
         }
     }
 
     // Fall back to password authentication.
-    if !authenticated {
-        match handle
-            .authenticate_password(target.username.clone(), target.password.clone())
-            .await
-            .map_err(|e| {
-                engine_error(
-                    "sftp_auth_failed",
-                    format!("SFTP password authentication failed: {e}"),
-                    true,
-                )
-            })? {
-            AuthResult::Success => {}
-            AuthResult::Failure { .. } => {
-                return Err(engine_error(
-                    "sftp_auth_failed",
-                    "SFTP authentication failed.",
-                    true,
-                ));
-            }
-        }
+    match handle
+        .authenticate_password(target.username.clone(), target.password.clone())
+        .await
+        .map_err(|e| {
+            engine_error(
+                "sftp_auth_failed",
+                format!("SFTP password authentication failed: {e}"),
+                true,
+            )
+        })? {
+        AuthResult::Success => Ok(()),
+        AuthResult::Failure { .. } => Err(engine_error(
+            "sftp_auth_failed",
+            "SFTP authentication failed.",
+            true,
+        )),
     }
+}
+
+async fn open_sftp_subsystem(handle: Handle<SftpHostKeyHandler>) -> Result<SftpConnection, String> {
     let channel = handle.channel_open_session().await.map_err(|e| {
         engine_error(
             "sftp_channel_failed",
@@ -1791,18 +1810,16 @@ impl SftpTarget {
     }
 }
 
+/// SEC-18: a directory candidate carries the user name at most, never the
+/// password. Candidates travel over IPC into the visible address field and
+/// React state; the password stays in the separate credential fields that
+/// the probe and the task creation already use.
 fn sftp_file_url(target: &SftpTarget, path: &str) -> String {
     let encoded = encode_remote_path(path);
     let credentials = if target.username.is_empty() {
         String::new()
-    } else if target.password.is_empty() {
-        format!("{}@", percent_encode_segment(&target.username))
     } else {
-        format!(
-            "{}:{}@",
-            percent_encode_segment(&target.username),
-            percent_encode_segment(&target.password)
-        )
+        format!("{}@", percent_encode_segment(&target.username))
     };
     let mut authority = crate::download::network_policy::format_authority_url(
         PROTOCOL_SFTP,
@@ -1818,8 +1835,6 @@ fn sftp_file_url(target: &SftpTarget, path: &str) -> String {
     let authority = authority
         .strip_prefix("sftp://")
         .expect("SFTP authority formatter must include its scheme");
-    // Keep credentials in the URL only for the in-memory handoff to the SFTP
-    // client; stored task URLs are sanitized before they reach this helper.
     format!("sftp://{credentials}{authority}{encoded}")
 }
 
@@ -1830,7 +1845,9 @@ fn encode_remote_path(path: &str) -> String {
         .join("/")
 }
 
-fn percent_encode_segment(value: &str) -> String {
+/// Percent-encode one URL path segment, keeping only RFC 3986 unreserved
+/// characters. Shared with the FTP directory candidates (FUN-52).
+pub(super) fn percent_encode_segment(value: &str) -> String {
     value
         .bytes()
         .flat_map(|byte| match byte {
@@ -1904,14 +1921,61 @@ mod tests {
         assert!(error.contains("sftp_directory_not_file"));
     }
 
+    /// SEC-18: directory candidates keep the user name for the create handoff
+    /// but never the password; this test used to require the password.
     #[test]
-    fn encodes_directory_entry_urls_with_credentials_for_selection() {
+    fn sec18_directory_entry_urls_never_carry_the_password() {
         let target =
             SftpTarget::parse_directory("sftp://alice:pass@example.com:2200/dir/").expect("target");
+        assert_eq!(target.password, "pass");
         assert_eq!(
             sftp_file_url(&target, "/dir/file name.bin"),
-            "sftp://alice:pass@example.com:2200/dir/file%20name.bin"
+            "sftp://alice@example.com:2200/dir/file%20name.bin"
         );
+    }
+
+    /// FUN-53: RSA signs with SHA-2 unless the server lists only `ssh-rsa`;
+    /// other key types never take a hash.
+    #[test]
+    fn fun53_rsa_keys_sign_with_sha2() {
+        let rsa = Algorithm::Rsa { hash: None };
+        assert_eq!(
+            sftp_signature_hash(&rsa, Some(Some(HashAlg::Sha512))),
+            Some(HashAlg::Sha512)
+        );
+        assert_eq!(
+            sftp_signature_hash(&rsa, Some(Some(HashAlg::Sha256))),
+            Some(HashAlg::Sha256)
+        );
+        // No server-sig-algs extension: rsa-sha2-256, never ssh-rsa.
+        assert_eq!(sftp_signature_hash(&rsa, None), Some(HashAlg::Sha256));
+        // The server lists ssh-rsa alone: SHA-1 is the only thing it accepts.
+        assert_eq!(sftp_signature_hash(&rsa, Some(None)), None);
+        for other in [Algorithm::Ed25519, Algorithm::Dsa] {
+            assert_eq!(sftp_signature_hash(&other, None), None);
+            assert_eq!(
+                sftp_signature_hash(&other, Some(Some(HashAlg::Sha512))),
+                None
+            );
+        }
+    }
+
+    /// FUN-53: PEM keys load; anything unreadable gets its own stable code
+    /// instead of a generic authentication failure.
+    #[test]
+    fn fun53_pem_private_keys_load_and_bad_keys_have_a_stable_code() {
+        for pem in [
+            include_str!("../../tests/fixtures/ssh/test-rsa-pkcs1.pem"),
+            include_str!("../../tests/fixtures/ssh/test-rsa-pkcs8.pem"),
+        ] {
+            let key = load_sftp_private_key(pem, None).expect("PEM RSA key loads");
+            assert!(matches!(key.algorithm(), Algorithm::Rsa { .. }));
+        }
+        let error = load_sftp_private_key("-----BEGIN NONSENSE-----\nAAAA\n", None)
+            .expect_err("garbage is not a key");
+        let payload: AppErrorPayload = serde_json::from_str(&error).expect("structured error");
+        assert_eq!(payload.code, "sftp_private_key_invalid");
+        assert!(!payload.recoverable);
     }
     /// ARC-30: classification keys off the SFTP status code, never the
     /// server-provided message text.

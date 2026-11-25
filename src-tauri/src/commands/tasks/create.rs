@@ -1847,13 +1847,27 @@ async fn persist_metalink_probe(
         },
     )
     .await?;
+    // FUN-44: pair manifest files with task rows by position, not by name.
+    // The planned name differs from the manifest name whenever the dialog
+    // renamed a single file, a same-named file already exists (`x (1).iso`),
+    // a single file sits in a directory, or sanitising rewrote a character;
+    // matching by name then skipped the file and its download failed with
+    // `metalink_no_resources`. The probe lists `metalink.files` in manifest
+    // order and `task_file_records_from_probe` plans one row per probed file
+    // in that same order.
+    if file_records.len() != metalink.files.len() {
+        return Err(crate::download::error::engine_error(
+            "metalink_invalid_manifest",
+            format!(
+                "Metalink planning produced {} file rows for {} manifest files.",
+                file_records.len(),
+                metalink.files.len()
+            ),
+            false,
+        ));
+    }
     let now = now_iso();
-    for file in &metalink.files {
-        let Some(record) = file_records.iter().find(|record| {
-            sanitize_probe_relative_path(&record.relative_path) == file.relative_path
-        }) else {
-            continue;
-        };
+    for (file, record) in metalink.files.iter().zip(file_records) {
         for resource in &file.resources {
             let resource_id = Uuid::new_v4().to_string();
             db::insert_metalink_resource(

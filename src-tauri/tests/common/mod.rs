@@ -103,11 +103,19 @@ pub struct TestPaths {
 #[allow(dead_code)]
 impl TestPaths {
     pub fn new(label: &str) -> Self {
+        // The clock alone is not unique: macOS reports microseconds, so two
+        // parallel fixtures could share a folder and one's Drop deleted the
+        // other's files mid-test.
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let id = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("time")
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("vibe-downloader-{label}-{id}"));
+        let dir = std::env::temp_dir().join(format!(
+            "vibe-downloader-{label}-{id}-{}-{unique}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         Self {
             temp: dir.join("file.bin.vibe-downloading"),

@@ -165,3 +165,27 @@ export function draftHashFields(
     expectedHashSha256: algorithm === "sha256" ? digest : null,
   };
 }
+
+/**
+ * SEC-18: credentials typed into a directory URL (`sftp://user:pass@host/dir/`).
+ * Directory candidates never carry a password, so when the user picks one the
+ * dialog moves these into the credential fields instead of the address field.
+ * Returns null unless the URL holds a password.
+ */
+export function embeddedUrlCredentials(value: string): { username: string; password: string } | null {
+  let url: URL;
+  try {
+    url = new URL(value.trim());
+  } catch {
+    return null;
+  }
+  if (!url.password) return null;
+  const decode = (part: string) => {
+    try {
+      return decodeURIComponent(part);
+    } catch {
+      return part;
+    }
+  };
+  return { username: decode(url.username), password: decode(url.password) };
+}

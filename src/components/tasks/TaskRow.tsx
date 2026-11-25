@@ -48,7 +48,12 @@ import {
 } from "@/components/tasks/row-recovery";
 import { describeSpeedTrend } from "@/components/tasks/SpeedSparkline";
 import { type ReorderAction, TaskContextMenu } from "@/components/tasks/TaskContextMenu";
-import { recoveryActionIcon, recoveryTone, restartCost } from "@/components/tasks/TaskRecoveryActions";
+import {
+  recoveryActionIcon,
+  recoveryTone,
+  restartCost,
+  restartCostShort,
+} from "@/components/tasks/TaskRecoveryActions";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { IconSwap } from "@/components/ui/icon-swap";
@@ -636,8 +641,9 @@ export const TaskRow = memo(function TaskRow({
             (matchesAction(event, "toggleSelection", keyPlatform) || matchesAction(event, "moveFocus", keyPlatform))
           ) {
             event.preventDefault();
-            // Ctrl/⌘+Space toggles this row in the multi-selection (the
-            // Windows list convention); plain Space only moves the focus.
+            // Ctrl+Space toggles this row in the multi-selection (the Windows
+            // list convention, ⇧Space on macOS where the system owns ⌘Space);
+            // plain Space only moves the focus.
             if (matchesAction({ ...event, defaultPrevented: false }, "toggleSelection", keyPlatform)) {
               onToggleSelected(task.id, !multiSelected);
               return;
@@ -1477,6 +1483,7 @@ const InlineRecovery = memo(function InlineRecovery({
       ? (restartCost(task, t) ?? t("recoveryDialog.restartDescription", { name: task.fileName }))
       : null;
   const restartTitle = restartConsequence ?? undefined;
+  const compactCost = compact && restartConsequence ? restartCostShort(task, t) : null;
   const moreFixesTitle =
     moreFixes.length > 1
       ? t("actions.moreFixesTitle", {
@@ -1492,9 +1499,10 @@ const InlineRecovery = memo(function InlineRecovery({
     // the error tint distinguishes it without creating another nested card.
     // It bleeds to the row's edges (negative margins = the row's padding), so
     // it reads as the row's own lower band, clipped by the row's corners.
-    // Capped at one line (verdict · cause) plus the price of a restart, so a
-    // failed row is at most one text line taller than a healthy one; the full
-    // wording stays in the title and in the details panel.
+    // The cause and the price of a restart are why this band exists, so narrow
+    // windows wrap them instead of cutting them off. The clamps only bound text
+    // that would not fit in any row; its full wording stays in the title and in
+    // the details panel. Compact keeps the price, in its short form.
     <div
       className={cn(
         "col-span-full -mx-2.5 flex flex-wrap items-center gap-x-2 gap-y-1 border-t px-2.5 sm:-mx-3 sm:px-3",
@@ -1511,8 +1519,14 @@ const InlineRecovery = memo(function InlineRecovery({
       ) : (
         <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-status-warning" aria-hidden />
       )}
-      <div className="flex min-w-[12rem] flex-1 flex-col">
-        <p className="truncate text-xs leading-5" title={cause ? `${message} · ${cause}` : message}>
+      <div className={cn("flex min-w-[12rem] flex-1", compact ? "flex-wrap items-baseline gap-x-2" : "flex-col")}>
+        <p
+          className={cn(
+            "text-xs leading-5 [overflow-wrap:anywhere]",
+            compact ? "line-clamp-2 min-w-0 flex-1 basis-40" : "line-clamp-3",
+          )}
+          title={cause ? `${message} · ${cause}` : message}
+        >
           <span className={cn("font-medium", tone === "danger" ? "text-status-danger" : "text-status-warning")}>
             {message}
           </span>
@@ -1525,8 +1539,13 @@ const InlineRecovery = memo(function InlineRecovery({
             </>
           ) : null}
         </p>
+        {compactCost ? (
+          <p className="shrink-0 whitespace-nowrap text-xs leading-5 text-text-primary" title={restartTitle}>
+            {compactCost}
+          </p>
+        ) : null}
         {restartConsequence && !compact ? (
-          <p className="truncate text-xs leading-5 text-text-primary" title={restartConsequence}>
+          <p className="line-clamp-2 text-xs leading-5 text-text-primary" title={restartConsequence}>
             {restartConsequence}
           </p>
         ) : null}

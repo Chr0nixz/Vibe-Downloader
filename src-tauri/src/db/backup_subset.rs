@@ -73,8 +73,12 @@ pub async fn restore_subset(
             "A staged restore is waiting to be applied on restart; it must be applied or discarded first.",
         ));
     }
-    let url = format!("sqlite://{}?mode=rw", db_path.display());
-    let pool = SqlitePool::connect(&url)
+    // SEC-16: this connection attaches the backup snapshot, so it also gets
+    // `trusted_schema = OFF`; the snapshot's schema was already compared with
+    // the migrations when it was materialized.
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(super::backup::untrusted_backup_options(db_path))
         .await
         .map_err(|e| format!("Could not open the live database for subset restore: {e}"))?;
     let result = restore_subset_on_pool(&pool, verified_db, selection).await;

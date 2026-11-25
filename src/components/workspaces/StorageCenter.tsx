@@ -12,6 +12,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
   type CleanupReport,
   groupReclaimable,
@@ -36,7 +37,6 @@ import {
   scanStorage,
 } from "@/lib/tauri";
 import { formatBytes } from "@/lib/utils";
-import { useTaskUIStore } from "@/stores/task-store";
 import { useToastStore } from "@/stores/toast-store";
 
 type ConfirmTarget =
@@ -61,7 +61,6 @@ type ConfirmTarget =
  */
 export function StorageCenter() {
   const { t } = useTranslation();
-  const setNav = useTaskUIStore((s) => s.setNav);
   const addToast = useToastStore((s) => s.addToast);
 
   const [scan, setScan] = useState<StorageScanResult | null>(null);
@@ -336,9 +335,12 @@ export function StorageCenter() {
 
             {/* Reclaimable artifacts grouped by kind. */}
             {reclaimableGroups.length > 0 ? (
-              <section aria-label={t("storageCenter.reclaimableTitle")} className="space-y-2">
+              <section aria-labelledby="storage-reclaimable-title" className="space-y-2">
                 <div className="flex flex-wrap items-center gap-2">
-                  <h2 className="text-xs font-semibold uppercase tracking-wide text-text-muted">
+                  <h2
+                    id="storage-reclaimable-title"
+                    className="text-xs font-semibold uppercase tracking-wide text-text-muted"
+                  >
                     {t("storageCenter.reclaimableTitle", {
                       count: totals.reclaimableCount,
                       bytes: formatBytes(totals.reclaimableBytes),
@@ -454,8 +456,11 @@ export function StorageCenter() {
 
             {/* Artifacts kept for resumable tasks — read-only plus per-task abandon. */}
             {resumableGroups.length > 0 ? (
-              <section aria-label={t("storageCenter.resumableTitle")} className="space-y-2">
-                <h2 className="text-xs font-semibold uppercase tracking-wide text-text-muted">
+              <section aria-labelledby="storage-resumable-title" className="space-y-2">
+                <h2
+                  id="storage-resumable-title"
+                  className="text-xs font-semibold uppercase tracking-wide text-text-muted"
+                >
                   {t("storageCenter.resumableTitle", { bytes: formatBytes(totals.resumableBytes) })}
                 </h2>
                 <p className="text-xs text-text-muted">{t("storageCenter.resumableHint")}</p>
@@ -488,15 +493,27 @@ export function StorageCenter() {
               </section>
             ) : null}
 
-            <p className="pt-2 text-center text-xs text-text-muted">
-              <button
-                type="button"
-                className="underline decoration-dotted hover:text-text-secondary"
-                onClick={() => setNav("about")}
-              >
-                {t("storageCenter.aboutCleanup")}
-              </button>
-            </p>
+            <div className="pt-2 text-center text-xs text-text-muted">
+              <Popover>
+                <PopoverTrigger asChild>
+                  <button
+                    type="button"
+                    className="rounded-sm underline decoration-dotted hover:text-text-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-primary"
+                  >
+                    {t("storageCenter.aboutCleanup")}
+                  </button>
+                </PopoverTrigger>
+                <PopoverContent
+                  side="top"
+                  align="center"
+                  className="w-80 max-w-[calc(100vw-2rem)] space-y-2 p-3 text-left text-xs leading-5 text-text-secondary"
+                >
+                  <p>{t("storageCenter.cleanupHelp.reclaimable")}</p>
+                  <p>{t("storageCenter.cleanupHelp.resumable")}</p>
+                  <p className="text-text-primary">{t("storageCenter.cleanupHelp.permanent")}</p>
+                </PopoverContent>
+              </Popover>
+            </div>
           </div>
         )}
       </div>

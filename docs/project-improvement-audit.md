@@ -1,6 +1,6 @@
 # 项目改进审计
 
-最后更新：2026-10-13
+最后更新：2026-11-25
 
 适用版本：Vibe Downloader `0.5.0`
 
@@ -49,7 +49,7 @@ ID 前缀含义：
 1. 不能仅凭编译通过关闭问题，必须满足该问题列出的验收条件。
 2. 涉及并发、取消、恢复、代理、认证或文件提交的问题必须有集成测试，不能只测纯函数。
 3. 涉及前端行为的问题至少运行 `pnpm typecheck` 和 `pnpm test:frontend`；UI 或打包变化还要运行 `pnpm build`。
-4. 新增 i18n key 时更新全部 7 个 locale，并运行 `pnpm check:i18n`。
+4. 新增 i18n key 时更新 `en` 和 `zh-CN`，并运行 `pnpm check:i18n --stable-only`（`verify:frontend` 和 CI 使用的门禁）；beta locale 只在明确要求时更新。
 5. Rust IPC 模型或命令签名变化后运行 `pnpm specta` 和 `pnpm check:bindings`。
 6. 修复完成后在本文将状态更新为 Closed，并记录关键测试；不要删除问题及其历史原因。
 7. 验收存在未完成部分时保留 In progress / Fixed locally；若独立拆分后关闭原条目，必须先为残项登记新 ID、验收条件及依赖，不得只在修复说明中口头延期。
@@ -425,6 +425,7 @@ Rust 测试挂起的根因值得单独记录，因为它是一个由测试暴露
 - **修复**：新增统一 `DirectoryProbeInput`（URL、凭据、私钥、代理），三协议命令与引擎目录探测复用 create/probe 的凭据与 `resolve_probe_proxy_config`；新建对话框把当前草稿凭据/代理传入目录探测，返回候选不含明文凭据。
 - **验证测试**：`directory_probe.rs`（`fun04_webdav_directory_probe_uses_draft_password`、`fun04_ftp_directory_probe_uses_draft_password`、`fun04_sftp_directory_probe_uses_private_key_credentials`、`fun04_ftp_directory_probe_uses_socks5_proxy`）；`create-draft.test.ts`。
 - **验收**：三协议的密码目录、SFTP 私钥目录和 SOCKS5 代理目录均有端到端测试，返回候选不含明文凭据。
+- **2026-11-24 复核**：SFTP 目录候选 URL 仍内嵌明文密码，后续由 `SEC-18` 跟踪；本条历史修复范围与状态不变。
 
 ### FUN-05（P1，Closed）：自动 sidecar 校验和发现与任务完成存在竞态
 
@@ -449,6 +450,7 @@ Rust 测试挂起的根因值得单独记录，因为它是一个由测试暴露
 - **修复**：禁用计划下载时调用与窗口打开相同的 `resume_schedule_paused_tasks`，仅恢复最新暂停原因为 `paused_by_schedule` 的任务；手动暂停（最新事件为 `paused`）与 `obey_schedule=false` 不恢复。
 - **验证测试**：`schedule_preemption.rs`（`fun07_disabling_schedule_resumes_schedule_paused_tasks`、`fun07_disabling_schedule_skips_manual_pause`、`fun07_schedule_then_manual_pause_not_resumed_on_disable`、`fun07_disabling_schedule_skips_obey_schedule_false`）。
 - **验收**：enabled → disabled 等价路径只恢复 schedule pause，不恢复 manual pause。
+- **2026-11-24 复核**：暂停命令的非法转移错误使计划窗口自动暂停不写 `paused_by_schedule`，窗口开启时也不派发排队任务，后续由 `ARC-68`、`ARC-71` 跟踪；本条历史修复范围与状态不变。
 
 ### FUN-08（P1，Closed）：Metalink strongest-hash 选择和完成汇总互相矛盾
 
@@ -465,6 +467,7 @@ Rust 测试挂起的根因值得单独记录，因为它是一个由测试暴露
 - **修复**：迁移 `006_metalink_resource_validators`；同镜像续传带 If-Range 并校验 Content-Range；跨镜像无 primary checksum 则截断重头；并行 part 路径对齐。
 - **验证测试**：`metalink_engine.rs`（`fun09_same_mirror_resume_persists_validators`、`fun09_cross_mirror_without_checksum_restarts_part`、`fun09_cross_mirror_with_checksum_allows_resume`、`fun09_mismatched_content_range_rejects_resume`）；`download::metalink::tests::fun09_parse_content_range_and_if_range_prefers_strong_etag`。
 - **验收**：镜像内容变化、validator 变化、错误 Content-Range 和 failover 测试不会发布混合文件。
+- **2026-11-24 复核**：跨镜像续传只校验当前镜像是否有校验器，可能发布拼接文件，后续由 `FUN-55` 跟踪；本条历史修复范围与状态不变。
 
 ### FUN-10（P1，Closed）：HLS 外部音轨和字幕是非对称的部分实现
 
@@ -473,6 +476,7 @@ Rust 测试挂起的根因值得单独记录，因为它是一个由测试暴露
 - **修复**：probe/`parse_ext_x_media` 相对 master 解析为绝对 URI；`build_hls_segment_plans` + `download_hls_rendition` 复用主 pipeline；选中轨失败返回 `hls_track_failed`；live 选中轨进入同一 poll loop。
 - **验证测试**：`hls_engine.rs`（`fun10_relative_audio_track_is_resolved_and_downloaded`、`fun10_selected_track_404_fails_visibly`）；`download::hls::tests`（相对 URI resolve）。
 - **验收**：相对 URI、选中轨失败可见、外挂轨复用主 pipeline。
+- **2026-11-24 复核**：外部轨道没有跨会话状态，后续由 `FUN-49` 跟踪；本条历史修复范围与状态不变。
 
 ### FUN-11（P1，Closed）：BT 做种时间限制未执行，UI 还会清空策略
 
@@ -489,6 +493,7 @@ Rust 测试挂起的根因值得单独记录，因为它是一个由测试暴露
 - **修复**：文档/UI 对齐 static/VOD first-pass；明确拒绝 multi-Period（`dash_multi_period_unsupported`）、未实现模板变量（`dash_template_unsupported`）；保留 dynamic / SegmentTimeline 拒绝；corpus 落在 `tests/fixtures/dash/`。
 - **验证测试**：`download::dash::tests`（`rejects_multi_period_mpd`、`rejects_time_template_placeholder`）；`dash_engine.rs`（fixture corpus probe 拒绝）；README / `dashLimitationsDescription`。
 - **验收**：Boundary 合同已锁定——支持矩阵逐项有正向或明确拒绝测试，未支持 manifest 不生成残缺文件。
+- **2026-11-24 复核**：受支持的分片 fMP4 DASH 产出空文件，上层 `BaseURL` 与继承寻址被丢弃，后续由 `FUN-42`、`FUN-50` 跟踪；本条历史修复范围与状态不变。
 
 ### FUN-13（P2，Closed）：浏览器正式发布能力与当前产品表述不一致
 
@@ -584,6 +589,7 @@ Rust 测试挂起的根因值得单独记录，因为它是一个由测试暴露
 - **验收**：用 `$Number%05d$` fixture 端到端下载成功，或探测阶段结构化报错。
 - **2026-09-13 修复**：两条路都做——`expand_number_template` 支持 `$Number$` 与 `$Number%0Nd$`（1-9 位宽度的 printf 零填充，不认识的 token 返回 None → `dash_template_unsupported` 结构化错误而非 404）；校验改上下文相关（`template_has_unsupported_vars(value, allow_number)`）：media 放行 Number 两种形式、**Initialization 中任何 `$Number` 一律拒绝**（DASH 规范 Number 不得用于 Initialization，旧 base 检查放行后 init 必 404）、其余标识符维持拒绝。
 - **验证测试**：单测 `expands_number_template_with_printf_width`（plain/%05d/%08d/多次出现/非法宽度矩阵）与 `template_validation_is_context_aware`；集成 `fun24_padded_number_template_downloads_padded_urls`（假服务器记录请求路径，断言 `/seg-00001.m4s`、`/seg-00002.m4s` 被请求且无裸 `$` 占位符上线）与 `fun24_number_in_initialization_template_is_rejected`（probe 结构化拒绝）。旧行为敏感性：还原 `.replace` 后 padded 测试失败。
+- **2026-11-24 复核**：端到端验收未检查输出，init＋m4s 形态产出空文件，后续由 `FUN-42` 跟踪；本条历史修复范围与状态不变。
 
 ### FUN-25（P2，Closed）：签名 CDN 下 DASH 续传退化为全量重下
 
@@ -647,6 +653,7 @@ Rust 测试挂起的根因值得单独记录，因为它是一个由测试暴露
 - **修复**：temp 改为 `{final}.{task_id}.vibe-downloading`；HLS/DASH staging 用 `{save_dir}/.vibe-staging/{task_id}/`；创建事务内 `list_reserved_final_paths` + `unique_final_path_among`；迁移 `005_final_path_active_unique.sql` 增加 partial UNIQUE；finalize 对已存在目标返回 `final_path_conflict`，跨卷经同目录 staging 再 atomic rename。
 - **验证测试**：`concurrent_same_name_creates_reserve_unique_final_paths`、`final_path_active_unique_index_exists`（`path_reservation.rs`，N=20）；`direct_download_conflicts_when_final_path_exists`（`http_engine.rs`）。
 - **验收**：并发同名任务各自唯一 final/temp；外部抢占 final 时不覆盖目标。
+- **2026-11-24 复核**：BT 引擎以 `overwrite: true` 直接写入保存目录，会覆盖不属于本任务的已有文件，后续由 `ARC-77` 跟踪；本条历史修复范围与状态不变。
 
 ### ARC-03（P0，Closed）：下载任务和 ffmpeg 子进程所有权不能可靠收敛
 
@@ -735,6 +742,7 @@ Rust 测试挂起的根因值得单独记录，因为它是一个由测试暴露
 - **修复**：`update_progress_in_tx` 默认不写 `task_files`；BT 从 `stats.file_progress` 批量更新真实 per-file 字节（节流 `task_updated`）；前端 `applyProgressToTask` 不再改写 `files[]`。
 - **验证测试**：`download::bt::tests::bt_file_progress_updates_are_independent_per_file`；`task-data-store.membership.test.ts`（progress tick 不改 `files[].downloadedBytes`）。
 - **验收**：多文件进度各自独立且总和一致；列表 progress payload 保持轻量。
+- **2026-11-24 复核**：BT 多文件进度按下标对应，种子内顺序与数据库排序不同时错位，后续由 `FUN-54` 跟踪；本条历史修复范围与状态不变。
 
 ### ARC-14（P1，Closed）：启动期 browser handoff 可能被接受后丢失
 
@@ -820,6 +828,7 @@ Rust 测试挂起的根因值得单独记录，因为它是一个由测试暴露
 - **验收**：fixture corpus 中加入超大 duration / 超小 segment duration 的 MPD，断言在解析阶段被拒绝且不产生残缺文件，进程内存不增长。
 - **2026-08-13 修复**：新增 `DASH_MAX_SEGMENTS_PER_REPRESENTATION = 100_000` 与结构化错误码 `dash_segment_count_too_large`（已登记进 [`stable-error-codes.ts`](../src/lib/stable-error-codes.ts) 及 7 个 locale）。校验分两层：解析期的 `template_segment_count`（顺带消除了原本重复两遍的分片数计算），以及 `build_segment_plans` 入口的统一上限——后者是必要的，因为 SegmentList 的长度只受 `CONTROL_PLANE_MAX_BYTES` 约束，走不到解析期的模板检查。
 - **验证**：`cargo test --lib download::dash::`（16 通过），新增 4 项：超大 duration 拒绝、边界值（正好等于上限）必须放行、SegmentList 在计划构建器被拒绝、非有限比值饱和到上限而非回绕。
+- **2026-11-24 复核**：只覆盖 DASH 分片数；HLS 分片数与 DASH 模板长度未受限，后续由 `PERF-22` 跟踪；本条历史修复范围与状态不变。
 
 ### ARC-23（P1，Closed）：退出时嵌套 timeout 使 abort 分支不可达，worker 被 detach
 
@@ -856,6 +865,7 @@ Rust 测试挂起的根因值得单独记录，因为它是一个由测试暴露
 - **验收**：连接黑洞地址时探测在 30 秒内返回结构化错误；对话框取消能立即中断进行中的探测。
 - **2026-09-12 修复**：`ProbeRequest` 新增 `cancel_token: Option<CancellationToken>`（后端内部结构，不进 Specta）。FTP `connect_session` 的拨号+TLS+登录整段包 30s 预算（`FTP_CONNECT_BUDGET`，新稳定码 `ftp_connect_timeout`）并与 token `select!`；SFTP `connect_sftp` 的重试循环整段包 30s 预算（`SFTP_CONNECT_BUDGET`，`sftp_connect_timeout`）同样与 token 竞争。HTTP 系控制面维持 client connect_timeout + `read_body_limited` 空闲超时的既有约束；对话框侧的取消源（UI → ProbeRequest）是后续 UX 项。
 - **验证测试**：`ftp_engine.rs`/`sftp_engine.rs` 各新增 `arc26_*_probe_with_cancelled_token_converges_immediately`（已取消 token 的探测秒级返回，证明 select! 收敛端到端贯通；超时分支与之同构）。
+- **2026-11-24 复核**：FTP 登录后的控制命令与 SFTP 认证仍无超时，后续由 `ARC-76` 跟踪；本条历史修复范围与状态不变。
 
 ### ARC-27（P1，Closed）：HTTP 分段重试的退避 sleep 不可取消
 
@@ -1246,6 +1256,7 @@ Rust 测试挂起的根因值得单独记录，因为它是一个由测试暴露
 - **修复方向**：Windows 上把引导文件 DACL 收敛为仅当前用户，或改用命名管道传递 token 而不落盘；给 `createDownload` 加令牌桶（建议 10 次/分钟，突发 5）；补 `Origin` 白名单（`chrome-extension://` / `moz-extension://`）作为纵深；把 token 从 query string 移到 `Sec-WebSocket-Protocol` 或首帧握手消息，避免出现在访问日志中。另外扩展侧 `background.js:138` 的 `api.runtime.onMessage` 忽略了 `_sender`，应校验 `sender.id === chrome.runtime.id`。
 - **验收**：超过配额的创建请求返回结构化错误；Windows 上非当前用户进程无法读取引导文件；扩展消息校验发送方身份。
 - **2026-09-15 修复（落地并行工作流，记录代拟）**：`browser_realtime.rs` 新增 `CreateDownloadRateLimiter`——令牌桶突发 5、每分钟 10，`createDownload` 超额返回结构化错误；`origin_allowed` 仅放行 `chrome-extension://`/`moz-extension://`，空 Origin 一律拒绝（纵深防御，浏览器 WebSocket 升级总会带 Origin）；Windows 引导文件经 `restrict_bootstrap_dacl`（`SetEntriesInAclW` + `PROTECTED_DACL_SECURITY_INFORMATION`，丢弃全部继承 ACE）把 DACL 收敛为仅当前用户——readonly 属性不再是唯一防线；扩展侧 `background.js` 的 `onMessage` 校验 `sender.id === api.runtime.id`。验收测试：`limiter_enforces_burst_then_refills_over_time`、`only_extension_origins_may_connect`、`bootstrap_dacl_grants_only_the_current_user`（均在模块单测）；扩展消息校验为静态实现，扩展侧无测试设施，如实记录。2026-09-15 复审补注：`restrict_bootstrap_dacl` 失败时选择 warn-and-continue 而非 fail-closed——继承 DACL 本就是同用户基线（acceptance 针对"非当前用户进程"），token 仍是 WebSocket 握手的唯一凭证，其余 SEC-04 缓解全部在场；为罕见无 ACL 支持的文件系统阻断整个桥启动不成比例。该语义为有意决策，非疏漏。
+- **2026-11-24 复核**：Unix 上令牌文件先以默认权限写入再改权限，引导文件退出时不清理，后续由 `SEC-24` 跟踪；本条历史修复范围与状态不变。
 
 ### SEC-05（P1，Closed）：明文口令、私钥与密钥全程无 zeroize
 
@@ -1254,6 +1265,7 @@ Rust 测试挂起的根因值得单独记录，因为它是一个由测试暴露
 - **修复方向**：给 `TaskCredentials` 与 `TaskCredentialsSecret` 加 `ZeroizeOnDrop`（需覆盖 serde 反序列化产物），`encryption_key` 返回 `Zeroizing<[u8; 32]>`，解密中间的 `Vec<u8>` 与返回的 `String` 改用 `Zeroizing`/`SecretString`。至少覆盖 password、private_key_data、private_key_passphrase 与解密后的 headers JSON。
 - **验收**：上述四类敏感数据在作用域结束时被擦除；新增测试验证 Drop 后缓冲区不含原文。
 - **2026-09-15 修复（落地并行工作流，记录代拟）**：`TaskCredentials`/`TaskCredentialsSecret` 派生 `Zeroize + ZeroizeOnDrop`（serde 反序列化产物随字段一并覆盖），解密中间缓冲与派生密钥改用 `Zeroizing`，`secure_headers::encryption_key` 返回 `Zeroizing<[u8; 32]>`（integration 侧固定密钥钩子同步迁移到 Zeroizing 形态）。验收测试：`task_credentials_zeroize_wipes_the_password_buffer`——先断言缓冲区确含原文（防恒真），`zeroize` 后断言原文消失。
+- **2026-11-24 复核**：FTP、SFTP、WebDAV 的目标结构仍把密码克隆进普通 `String`（未单独编号，见 `ENG-16`）；本条历史修复范围与状态不变。
 
 ### SEC-06（P2，Closed）：`browser_messages` 永久保留含凭据的完整 URL
 
@@ -1264,6 +1276,7 @@ Rust 测试挂起的根因值得单独记录，因为它是一个由测试暴露
 - **2026-08-26 复核**：增长维度进一步确认——`clear_tasks` 的十表清理序列（task_state.rs:135-191）同样不触碰 browser_messages，用户手动「清除全部任务」也无法回收空间；`latest_browser_error` 因 (browser, created_at DESC) 索引保持 index seek、不受增长拖累，真实成本是 DB 文件与每次 VACUUM INTO 导出（connection.rs:218）的无界膨胀，以及含凭据 URL 的无限期留存。修复建议不变；prune 建议挂到 lib.rs:564-586 既有启动清理块，与另外三个 prune 并列。
 - **2026-09-12 修复**：`browser_messages` 入库前经 `sanitize_url_for_storage` 剥离 query 与 fragment（预签名 URL 与 query token 不再落盘；任务创建在内存中先行消费完整 URL，功能不受影响）；新增 `prune_browser_messages`（按龄 30 天 + 每浏览器 200 条上限，照 `prune_task_events` 的两步范本），接入启动维护序列。
 - **验证测试**：cleaning 行为与既有 `browser_messages_track_duplicates_and_latest_error` 套件回归通过；清洗为纯函数（parse 失败原样保留，非 URL 泄漏向量）。
+- **2026-11-24 复核**：被拒绝的交接仍以含 userinfo 的 URL 入库，后续由 `SEC-23` 跟踪；本条历史修复范围与状态不变。
 
 ### SEC-07（P2，Closed）：Windows 上完成动作命令存在工作目录劫持面
 
@@ -1322,6 +1335,7 @@ Rust 测试挂起的根因值得单独记录，因为它是一个由测试暴露
 - **验收**：ftp://10.0.0.1/ 与 sftp://169.254.169.254/ 在创建与剪贴板入口被结构化拒绝；开启白名单后行为可解释且有提示。
 - **2026-09-12 修复**：`connect_session`（FTP）与 `connect_sftp`（SFTP）建连前执行 `assert_connectable_authority`（字面量判定 + DNS 解析审查），失败返回结构化 `intranet_target_blocked`。内网白名单为后续产品项（同 SEC-10 注）。
 - **验证测试**：`ssrf_engine.rs` 新增 `sec12_ftp_probe_rejects_hostname_resolving_to_private_ip`（localhost 目标在拨号前被拒，listener 无连接）。
+- **2026-11-24 复核**：隐式 FTPS 的 PASV 地址不经过策略检查，后续由 `SEC-17` 跟踪；本条历史修复范围与状态不变。
 
 ## 十、工程门禁与可维护性
 
@@ -1680,6 +1694,7 @@ Rust 测试挂起的根因值得单独记录，因为它是一个由测试暴露
 - **2026-09-28 修复证据**：两层修复。**(A) 统一排空**：`pause_task`、`retry_task`、`retry_task_with_mirror`、`cancel_task` 的非 BT 分支全部改为 `crate::cancel_and_drain_control(control, 5s)`（限时等待 + 超时 abort + join，与 ARC-45 重新开始路径同一函数），不再存在「timeout 后丢弃 JoinHandle」的分离路径——worker 在状态转移前必然已退出，「暂停后立即继续」不可能出现双写者；`restart_quiesce` 既有的顽固 worker 有界排空测试覆盖同一函数。BT 分支保持 abort（会话由 `delete_runtime_task` 接管，无检查点回写路径）。**(B) 条件检查点（防御纵深）**：`checkpoint_task_progress`（HTTP 分段）、`update_task_progress`（FTP/SFTP/HLS/DASH/BT 共享）、`update_task_runtime_progress`（Metalink）、`update_task_and_segment_progress`（HTTP direct）对 `downloading` 目标的写入统一加「live-owner 门」：任务已离开 `downloading`/`retrying` 时降级为只写 `downloaded_bytes`（工作单元只写 `downloaded_until`），不再翻状态、速度、健康摘要；引擎自身的终态写入（Paused/WaitingNetwork/Failed/Completed）保持无条件。四个函数改为 `begin_immediate` 事务——新增的读后写形态会触发 ARC-06/ARC-21 的 BUSY_SNAPSHOT 升级竞态，`state_machine_busy` 压力测试实测复现后修复。测试：新增 `late_checkpoint_guard.rs` 5/5（live 检查点行为不变、暂停后迟到检查点保字节不翻状态且 Paused→Queued 仍可转移、取消后共享写入门控、Metalink 运行时写入门控、direct 任务+单元联动门控）；`state_machine_busy` 2/2、`segments` 34/34（一处既有测试补上生产时序的 Downloading 前置转移）、`restart_quiesce` 4/4、`shutdown_drain`、`scheduler_*`、http/ftp/sftp/metalink/hls 引擎套件全部通过；clippy `--all-targets -D warnings` 干净。真实 NAS/慢盘上的端到端「8 秒刷盘延迟 + 暂停」走查待实机（故为 Fixed locally）。
 - **2026-09-29 复核补测与取舍说明**：(1) 5 处「移除控制 + 排空」合并为 `lib.rs` 的 `remove_and_drain_control`（常量 `USER_ACTION_DRAIN_GRACE = 5s`），覆盖暂停、取消、重试、按镜像重试和重新开始（ARC-45）。(2) 原本没有任何测试走暂停这条路径。现新增组合级故障注入测试 `late_checkpoint_guard.rs::pause_drain_aborts_stalled_flush_before_its_late_checkpoint`：worker 卡在不理会取消的 1.5 秒「刷盘」中（审查里的 8 秒按比例缩短），测试调用 `pause_task` 使用的同一个 helper 和状态机转移，断言：排空受宽限期约束，状态转移前 worker 已被丢弃，迟到检查点始终没有执行，任务稳定停在 `Paused`，并且可以合法转为 `Queued`。命令本身需要真实的 AppHandle，所以测试从 helper 这一层切入。(3) 取舍：宽限期到期后 supervisor 被 abort，它收尾时的 `converge_download_outcome` 不会执行。其中，downloads 映射由 helper 事先移除；派发由命令自己在状态转移后触发；runtime-lock 条目在调用方持锁期间本来就无法驱逐，会由下一次运行的收尾清理；但**请求头缓存条目**原先会残留，而下一次启动先读缓存、后读数据库，残留条目会绕过持久化请求头的过期检查。现在由 helper 在排空后清除，测试也断言了这一点。(4) 残留风险：abort 丢弃的是引擎的 future，引擎内部用 JoinSet 派生的 worker 只会被 abort、不会被 join，已提交到阻塞线程池的文件 I/O（`tokio::fs`）可能在 helper 返回后才结束；数据库一侧由 B 层门控兜底。每次进度写入多一次 SELECT 并改用 IMMEDIATE 事务，大约每个任务每秒一次，尚未做基准测量。
 - **2026-09-29 ARC-62 后续修正**：上段记录的是 ARC-62 实施前的行为与剩余风险，不再描述当前代码。下载 owner 现在覆盖 supervisor、派生 worker、文件句柄、已提交的阻塞文件 I/O、BT 存储写入和 ffmpeg 子进程。宽限期到期只返回本地化 `task_stop_pending`，保留下载槽及任务所有权；暂停、重启和删除不得启动新写者或清理文件，待原 owner 排空后可重试。迟到检查点门控继续作为数据库防御层。验证见 ARC-62。
+- **2026-11-24 复核**：监督任务收敛对所有取消都写 `Paused`，使正常排空的暂停命令返回非法转移错误，后续由 `ARC-68` 跟踪；本条历史修复范围与状态不变。
 
 ### ARC-58（P3，Fixed locally）：完成动作可能重复触发，最后一个任务失败时又不触发（R27-A07）
 
@@ -1688,6 +1703,7 @@ Rust 测试挂起的根因值得单独记录，因为它是一个由测试暴露
 - **验收**：两任务并发完成只触发一次完成动作；去重标志在队列重新有任务后复位可再次触发；回归覆盖「最后任务失败」路径的所选语义。
 - **2026-09-28 修复证据**：`Scheduler` 新增 `completion_action_fired` 原子标志；`maybe_emit_completion_action` 在通过存活门与设置门之后、执行动作之前用 `claim_completion_action`（`swap(true)` 单胜者原语，自由函数以便直接测试）选举唯一触发者。`start_task` 的状态转移成功分支复位标志（队列重新有工作 → 下一轮排空可再次触发）。失败路径：supervisor 的 `failed` 分支现在也调用 `maybe_emit_completion_action(…, triggered_by_failure = true)`，由新设置 `completion_include_failures`（默认 false = 历史「全部成功才触发」语义〔2026-09-29 更正：此实现只看最后结束的那个任务是否成功，更早的失败会被忽略，并不是「全部成功」；已重写，见下条〕）决定是否放行，设置检查在 claim 之前，被拒绝的失败触发不会消耗单胜者额度。设置贯通：`AppSettings`/`UpdateSettingsInput` 新字段、`db/settings.rs` 键+派生+upsert+`APP_SETTING_KEYS`（34 键）、设置页开关（完成动作区、随 `completionAction = none` 禁用）、7 locale 新键 `settings.completionIncludeFailures(Tip)`、specta bindings 再生成、浏览器 mock 同步。测试：`arc58_completion_action_claim_is_single_winner_until_rearmed`（首个 claim 胜出、第二个被去重、复位后可再次单次触发）；`segments` 34/34（4 处 `AppSettings` 字面量补新字段）、`completion_action`、`scheduler_logic` 17/17、`scheduler_dispatch` 通过；`pnpm typecheck`、`check:i18n`（7 locale）、`SettingsPage.test.tsx` 13/13 通过；clippy `--all-targets -D warnings` 干净。真实双任务并发完成的端到端观察待实机（故为 Fixed locally）。
 - **2026-09-29 复核修正**：评测发现三个问题。一是默认关闭时的语义并非「全部成功」；二是设置说明在 7 个 locale 里都称「最后一个任务被取消也会执行」，而取消路径从不调用完成动作；三是测试只验证了 `AtomicBool::swap` 本身，删掉复位语句或删掉失败判断，测试依然通过。现把原子标志换成 `CompletionRound`（`scheduler/mod.rs`）：一「轮」指上一次决策之后启动的全部任务。每个任务启动都记入当前轮，没有打开的轮时新开一轮。真实失败（非用户取消）和校验和不匹配会在 supervisor 释放 downloads 槽**之前**记下，所以任何看到队列排空的 supervisor 都一定能看到这些失败。第一个看到排空的 supervisor 关闭本轮（单胜者去重）；关闭前如果又有任务启动，代次号就会变化，这次决策作废。决策时会重新读取失败任务的当前状态：用户后来重试成功的不再算失败，被删除的也不算；数据库读取出错时按失败处理，不让关机类动作放行。`completion_include_failures` 关闭时，只要本轮还有未解决的失败就不执行；开启时，队列一清空就执行。用户暂停或取消导致的排空从不参与决策，这一轮的失败会带进下一批，这是对关机、睡眠这类动作更保守的选择。7 个 locale 的说明文案都按这个语义重写。原来的同义反复测试已删除，新增 5 条：单轮只决策一次、下次启动重新开轮；与启动竞态的旧快照不能关轮；失败在本轮内保留、下一轮清空；`completion_action_permitted` 真值表；基于真实数据库的决策测试（更早的失败即使最后一个任务成功也计入、重试成功后视为已解决、校验和不匹配计为失败）。supervisor 里「先记失败、再收尾、失败分支也参与决策」的接线需要真实 AppHandle，只经过代码审阅，没有自动化测试。
+- **2026-11-24 复核**：等待自动重试的任务不阻止完成动作，准备与启动阶段失败不计入完成轮次，后续由 `ARC-69`、`ARC-75` 跟踪；本条历史修复范围与状态不变。
 
 ### UX-43（P1，Fixed locally）：剪贴板监控默认开启，任何复制的链接都会弹出新建窗口并自动探测（R27-U01）
 
@@ -1735,6 +1751,7 @@ Rust 测试挂起的根因值得单独记录，因为它是一个由测试暴露
 - **修复合同**：停止结果必须反映真实写者收敛；未退出时保留任务所有权并拒绝删除/重启，不能以数据库状态保护替代文件所有权。覆盖所有引擎的派生任务和文件 I/O 生命周期，保留有界可反馈的用户控制路径。
 - **验收**：实际派生 worker 与不可立即取消的阻塞写入分别跨过宽限期；停止返回前已退出，或明确返回未收敛且禁止新写者与文件删除；最终完成后可重试操作且没有槽位泄漏。
 - **2026-09-29 实现与本地验收**：新增共享生命周期 owner、受跟踪的子任务集合、写入句柄和 BT 存储包装；HTTP、FTP、SFTP、HLS、DASH、WebDAV、Metalink、BT 的下载入口都在 owner 生命周期内运行。阻塞文件写入完成前 owner 不释放；ffmpeg 子进程也由 owner 等待退出。停止宽限期超时不再 abort 丢弃 supervisor，而是返回 `task_stop_pending`，保留下载控制项与槽位，并阻止重启、删除和文件清理；原写者最终退出后，暂停状态收敛且用户可重试操作。测试覆盖派生 worker 与阻塞 flush 跨越超时、重启超时保留 owner、删除期间阻塞写入拒绝清理、排空后删除/重启恢复；`lifecycle_drain` 2 项、`restart_quiesce` 2 项、`task_deletion` 6 项通过。完整 `pnpm test:rust` 通过（2 个性能基准按设计忽略），Clippy `--all-targets -D warnings` 与 `cargo fmt --check` 通过。尚缺真实慢盘和打包 Tauri 操作证据，故为 Fixed locally。
+- **2026-11-24 复核**：监督任务收敛对所有取消都写 `Paused`，使正常排空的暂停命令返回非法转移错误，后续由 `ARC-68` 跟踪；本条历史修复范围与状态不变。
 
 ### ARC-63（P3，Fixed locally）：更新安装与系统退出未贯通停机排空（R27-A08）
 
@@ -1742,6 +1759,7 @@ Rust 测试挂起的根因值得单独记录，因为它是一个由测试暴露
 - **修复合同**：更新安装和 relaunch 复用后端排空入口；窗口关闭、托盘退出和 Tauri `ExitRequested` 共用单胜者生命周期状态，避免重入；排空超时保留 owner 并拒绝安装/重启；已验签更新包才可进入停止阶段。
 - **验收**：更新包下载/验签完成后活动 HTTP/媒体任务先停止，排空失败不安装/重启；下载失败或取消不触碰现有任务，手动暂停任务不被自动恢复；真实安装包退出后无遗留 ffmpeg；记录外部强制终止的恢复边界。
 - **2026-09-29 实现与本地验收**：新增 `AppLifecycle` 状态机，统一普通退出、窗口关闭、托盘退出和 Tauri `ExitRequested`。生命周期闸门与调度器的任务预留同步，退出开始后不再启动新 worker；单一 exit claimant 执行排空，重复请求只等待/拦截，不会第二次调用退出。排空同时等待下载槽和 supervisor 全生命周期（含校验及收尾）归零，不再 abort 或从控制表移走 handle；普通退出在 owner 排空前保持进程存活，updater/relaunch 用 30 秒预算，超时返回 `task_stop_pending` 并取消准备态，安装和重启都不执行。updater 已拆为下载/验签 → 后端排空 → `install()` → relaunch；下载失败不会调用排空，安装或 relaunch 失败会恢复调度，但只派发 Queued，不会恢复手动 Paused。启动恢复页的 retry/reset/relaunch 同样先调用后端准备命令。`shutdown_drain` 4 项通过（含超时 owner 保留、supervisor 收尾等待和并发退出单胜者）；updater-store 3 项及 StartupGate 排空/relaunch 测试通过；完整 `pnpm test:rust`、前端 414 项、TypeScript、Biome、i18n、`pnpm build`、`pnpm check:bundle`、Clippy 全目标和 Rust 格式检查通过。真实安装包退出后无遗留 ffmpeg 尚未在候选包中验证，故为 Fixed locally。操作系统强制结束进程或断电无法被应用拦截；重启后由现有 interrupted-task 恢复逻辑处理，不能保证强制终止瞬间的文件操作安全。
+- **2026-11-24 复核**：可撤销的退出请求使后台循环永久退出，睡眠或安装失败后自动重试、计划窗口等不再工作，后续由 `ARC-72` 跟踪；本条历史修复范围与状态不变。
 
 ### FUN-34（P1，Fixed locally）：运行中单任务限速与定时限速没有统一实时策略（R27-F03、R27-U06）
 
@@ -1791,6 +1809,7 @@ Rust 测试挂起的根因值得单独记录，因为它是一个由测试暴露
 - **修复合同**：授权绑定任务来源、目标 authority 和确认时解析出的地址集合；创建、目录探测、重试、续传、派生清单/种子请求、浏览器交接、任务详情撤销以及备份恢复使用同一策略。授权不升级为全局白名单，旧任务保持保守拒绝，临时授权草稿过期后不可复用。
 - **验收**：明确授权的私网 IPv4、IPv6 ULA、CGNAT 和 localhost 目标可在任务内访问；无授权、跨 authority、DNS rebinding、公网跳私网、链路本地、组播和 metadata 地址均被结构化拒绝；HTTP、WebDAV、FTP、SFTP、HLS、DASH、Metalink 和 BT 控制面行为一致。
 - **2026-10-02 实现与本地验收**：新增 `NetworkPolicy` 与 `network_authorizations`/`task_network_policies` 持久化；所有下载引擎和目录探测接入任务策略，客户端缓存指纹包含策略；浏览器 `authorization_required` 打开桌面授权窗口，扩展明确提示用户，自动接管在授权前恢复浏览器原下载。Rust 网络策略单测、BT/目录探测/HTTP/SSRF 集成测试及备份相关测试通过；完整 Rust 门禁修正并覆盖第 10 个迁移。真实 NAS、Tailscale、企业内网 DNS 和候选/发布安装包仍待外部验收，因此保持 Fixed locally。
+- **2026-11-24 复核**：隐式 FTPS 数据连接与 BT tracker 请求不经过任务策略，后续由 `SEC-17`、`SEC-21` 跟踪；本条历史修复范围与状态不变。
 
 ### SEC-15（P1，Fixed locally）：跨协议内网策略和浏览器边界不一致（R27-F01）
 
@@ -1798,6 +1817,7 @@ Rust 测试挂起的根因值得单独记录，因为它是一个由测试暴露
 - **修复合同**：以统一 `NetworkPolicy` 执行 literal、DNS、连接地址和 redirect 检查；策略按 authority + resolved IP 绑定，禁止 metadata/link-local/multicast，拒绝 DNS rebinding 和跨 authority 扩权；客户端缓存键必须区分任务策略。浏览器只负责把候选送到桌面授权流程，不直接授予网络访问。
 - **验收**：所有网络引擎和派生请求均经过同一策略；未授权地址在建立连接前被拒；显式授权的 localhost 可用但无授权仍拒绝；浏览器事件、弹窗状态、浏览器自动接管和备份恢复均保持上述边界。
 - **2026-10-02 实现与本地验收**：`NetworkPolicy` 覆盖 HTTP、HLS、DASH、Metalink、WebDAV、FTP、SFTP、BT 及目录探测；策略指纹进入网络客户端缓存；私网 IPv4/IPv6 ULA/CGNAT/localhost 授权和 metadata/link-local/组播拒绝均有测试。扩展新增 `authorization_required` 状态文案与自动接管恢复行为。真实网络矩阵、企业证书和发布 profile 仍待 B7/发布验收，因此保持 Fixed locally。
+- **2026-11-24 复核**：隐式 FTPS 数据连接与 BT tracker 请求不经过任务策略，后续由 `SEC-17`、`SEC-21` 跟踪；本条历史修复范围与状态不变。
 
 ### FUN-37（P1，Fixed locally）：短暂网络故障不能跨任务重试预算自动恢复（R27-F02、R27-F09）
 
@@ -1805,6 +1825,7 @@ Rust 测试挂起的根因值得单独记录，因为它是一个由测试暴露
 - **修复合同**：仅对传输/超时、429 和 5xx 等瞬时错误进行任务级重试；预算、原因及截止时间持久化，退避使用指数增长和抖动，最多 10 次、单次等待不超过 30 分钟。接受 delta-seconds 与 RFC 1123 HTTP-date。失败收敛可从 coordinator 的 `failed` 状态原子入队；用户暂停、取消和手动状态转换胜出时不复活任务；成功清预算，耗尽时持久化最终次数与原因。
 - **验收**：覆盖失败态收敛、预算持久化/耗尽、暂停竞态、认证与磁盘错误不自动重试、429 秒数和 HTTP-date；延迟队列在修改或启动时重新安排最近唤醒。
 - **2026-10-02 实现与本地验收**：迁移 `011_task_retry_state` 保存 attempt/reason，`tasks.retry_after_at` 保存下一截止时间；调度器常驻 watcher 使用可保留的单 waiter 通知并按截止时间派发。仅对带 `recoverable` 标记且能归类为具体瞬时传输/超时、429 或 5xx 的错误自动重试；通用 `network_error`、解码错误和畸形响应体不再凭字符串猜测重试，明确的连接中断统一使用 `transport_interrupted`。无 `Retry-After` 时省略可选 JSON 字段，保持旧错误文本形状；HTTP 429/5xx payload 带绝对截止时间。scheduler failed-state 收敛、预算持久化、暂停竞态与耗尽测试通过；秒数/RFC 1123 端到端 payload 测试通过。全 Rust 套件 `cargo test --locked --manifest-path src-tauri/Cargo.toml -j 2` 通过（368 个库测试及所有集成/文档测试，2 个性能基准按设计忽略），全目标 Clippy 与 fmt 通过。真实 2 分钟 Wi-Fi/VPN 中断、系统网络变化唤醒和候选安装包仍待 B7 实机验收；重试目前由持久化截止时间驱动，不声称接入了 OS 网络变化事件，因此保持 Fixed locally。`R27-U03` 的速度/剩余时间 UI 诊断未纳入本批，按已确认范围保留。加固复核还新增 `transport_interrupted` 的结构化传输错误、畸形响应体不自动重试，以及弱 ETag 不能单独授权未知大小续传的回归测试；2026-10-02 全 Rust 371 个库测试及全量集成/文档测试、全目标 Clippy 和 Rust fmt 通过。
+- **2026-11-24 复核**：等待自动重试的任务对完成判定不可见，完成动作提前触发，后续由 `ARC-69` 跟踪；本条历史修复范围与状态不变。
 
 ### FUN-38（P2，Fixed locally）：未知大小 HTTP 任务重试会丢弃安全续传能力或卡在不可恢复状态（R27-F04）
 
@@ -1910,6 +1931,337 @@ Rust 测试挂起的根因值得单独记录，因为它是一个由测试暴露
 - **修复合同／验收**：为受控系统 PNG 选择允许的图像载入路径，保留 script／connect 等其他 CSP 边界；图片失败时恢复通用文件类型图标，不留破图、不重复请求。新增组件回归，并在实际候选包中验证 `naturalWidth > 0` 和异常图片回退；浏览器开发服务的成功不能替代原生 CSP 验收。
 - **本地修复**：仅在 `img-src` 增加 `data:`；其他配置指令不变。`TaskRow` 按失败 URL 保留通用文件类型回退，新图标 URL 可重新加载。新增 2 项回归覆盖加载错误／进度更新不重试及复用行的新图标；`pnpm typecheck`、`pnpm test:frontend`（83 文件、484 测试）、`pnpm build` 在 Windows dirty 工作区通过。
 - **2026-10-13 原生验收**：新 NSIS 实际安装后的 4 个 PNG 均 `complete=true`、`naturalWidth=40`／`naturalHeight=40`；强制坏图后显示通用 SVG，选行重渲染不留 `<img>`、额外提取 IPC 为 0。实际触发并观察内联脚本／外域 fetch 的 CSP 拒绝，500px 布局无横向溢出或破图；桌面、回退与窄窗口截图已人工查看。7 个应用／WebView2 进程退出后全部结束，详情见 [矩阵 6.3](b7-acceptance-matrix-2026-10-02.md#63-2026-10-13-图标与二进制包装修复验收)。只覆盖 Windows／当前 WebView2／测试 profile，其他平台与正式环境继续 B7，保留 Fixed locally。
+
+## 2026-11-24 审查登记
+
+来源：[项目分析与审阅 2026-11-24](project-review-2026-11-24.md)（`R29-*` 本地编号）。审阅中的「子审阅追踪」条目已在登记前由第二轮只读复核逐条对照当前源码重验；除 `SEC-24` 部分成立外均确认成立，`FUN-45` 由 P2 上调为 P1，`ARC-75` 由 P3 上调为 P2。原有 Closed／Fixed locally 条目保留其历史修复范围与状态，与本批发现不符之处在原条目下追加「2026-11-24 复核」说明并指向本节新 ID。状态只在对应验收有实际证据后更新。
+
+审阅 6.2～6.5 节列出的较小问题（打包音频 HLS 以 `.ts` 暂存、HLS 固定使用重定向后的媒体列表地址、未知大小 FTP 任务失败后不可续传、FTP 只尝试首个解析地址且只用 PASV、`.torrent` 下载读循环无空闲超时、本地 `.torrent` 读取无上限、Metalink 大小求和溢出与文件数／镜像数无上限、macOS 单实例套接字名固定、Firefox 包只声明 `background.service_worker`、桥接令牌位于查询串）尚未逐条复核，复核后再登记。
+
+### ARC-68（P1，Fixed locally）：暂停正在下载的任务返回非法转移错误（R29-A01）
+
+- **证据／影响**：`pause_task` 先 `remove_and_drain_control` 取消并等待监督任务；监督任务收尾时 `converge_download_outcome` 对任何取消都把 `Downloading`／`Retrying` 写成 `Paused`（ARC-62 本意只针对用户命令已超时返回的情形）。随后 `pause_task` 请求 `Paused → Paused`，转移表没有自转移，返回 `TransitionError::Illegal` 的原始英文字符串而非稳定错误码。任务实际已停，但界面提示操作失败，不写 `paused` 事件、不把分段复位为 `Pending`；「全部暂停」把每个活动任务计为失败；计划窗口关闭时的自动暂停遇错 `continue`，不写 `paused_by_schedule`，窗口再开或关闭计划功能时这些任务不会恢复（`FUN-07` 失效）。
+- **修复合同**：用户暂停在引擎于宽限期内停下的正常情形返回成功，且写入 `paused` 事件与分段复位；排空超时、监督任务稍后收敛的情形同样留下 `paused` 事件与分段复位。错误路径只返回稳定错误码。
+- **验收**：经过真实监督任务收敛（而非跳过收敛的假 worker）的暂停回归测试：返回成功、事件与分段状态正确；计划窗口关闭路径写入 `paused_by_schedule` 并可由窗口开启恢复；批量暂停计为成功。
+- **2026-11-24 实现与本地验收**：新增 `state_machine::transition_task_to_paused`，用户暂停与监督任务的取消收敛共用同一组暂停值（状态、`paused` 事件、分段复位为 `Pending`），收敛分支改走条件状态转移；`pause_task_locked` 排空后发现任务已是 `Paused` 即按成功处理，`Illegal`／`Conflict` 统一返回 `task_state_changed`。副作用：取消、重试、重启、删除的排空收敛也会先留下一条 `paused` 事件。回归测试 `arc68_pause_succeeds_when_supervisor_converges_inside_grace`（经真实 `converge_download_outcome`，去掉修复后失败）与 `arc68_late_convergence_records_event_and_resets_segments`。2026-11-24 本机 macOS、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host` 65 个目标 903 通过、0 失败、3 忽略，`cargo clippy … --all-targets -D warnings` 与 `cargo fmt --check` 通过。未在真实 Tauri 窗口中实测，批量暂停与计划窗口路径依赖同一函数、没有单独的端到端测试。
+
+### ARC-69（P1，Fixed locally）：完成动作在最后一个任务等待自动重试时提前触发（R29-A02）
+
+- **证据／影响**：可重试错误使任务回到 `queued` 且 `retry_after_at` 在未来；随后 `should_emit_completion_action` 用 `list_queued_task_records` 判断队列，后者过滤 `retry_after_at > now` 的行，队列被判为空；`failure_is_unresolved` 只认 `Failed`／`NeedsAttention`，本轮也被判为无失败。`run_command` 立即执行；关机、睡眠、退出在前端倒计时后直接执行（`AppShell.tsx` 的 `runCompletionAction` 不再复查），重试约 1 秒后才重新开始下载。缺口在 `FUN-37` 引入自动重试后出现。
+- **修复合同**：完成判定的存活条件统计所有 `queued` 行（含等待自动重试的行）；等待自动重试的任务在本轮内算作未完成。破坏性动作在倒计时结束执行前由后端复查仍满足条件。
+- **验收**：最后一个活动任务进入自动重试等待时，`run_command` 与破坏性动作都不触发；重试成功后本轮正常判定；重试耗尽为失败时按 `completion_include_failures` 判定。
+- **2026-11-24 实现与本地验收**：`should_emit_completion_action` 改用 `db::has_queued_task`，统计全部 `queued` 行（含等待自动重试）；`request_system_shutdown`／`sleep`／`hibernate` 在执行前用同一存活判定复查，不满足时返回新稳定码 `completion_action_superseded`（`en`、`zh-CN`）。`exit_app` 不复查：退出走统一排空且任务保持可恢复。回归测试 `arc69_retry_pending_task_holds_completion_action`。2026-11-24 本机 macOS、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host` 65 个目标 903 通过、0 失败、3 忽略，`cargo clippy … --all-targets -D warnings` 与 `cargo fmt --check` 通过；`pnpm typecheck`、`pnpm lint`、`pnpm test:frontend`（86 文件 530 通过）、`pnpm check:i18n --stable-only`、`pnpm specta` 后 `bindings.ts` 无差异。命令层复查需要 Tauri 状态，没有自动化测试。
+
+### ARC-70（P2，Fixed locally）：重试监视器在到期任务无法派发时零延迟空转（R29-A03）
+
+- **证据／影响**：`scheduler/mod.rs` 的重试监视器用 `to_std().unwrap_or_default()` 计算等待时长，截止时间已过时为零；`next_retry_after_at` 不排除已过期行。到期任务因活动槽已满、主机连接已满或处于关闭的计划窗口（`obey_schedule=1`）而无法派发时，循环约每毫秒查一次库、读一次设置并争用调度器锁，后一种情形持续整个关闭窗口。
+- **修复合同**：重试监视器只等待未来的截止时间；已到期的行作为普通排队任务由槽位释放、窗口开启等既有派发事件处理。
+- **验收**：活动槽已满且存在已到期重试行时，监视器进入有界等待而不重复查询；槽位释放后该任务被派发。
+- **2026-11-24 实现与本地验收**：重试监视器改由 `retry_wakeup` 决定下一步：首次见到已到期截止时间立即派发一次；该派发未能启动任务后只在重试计划变化或 5 秒兜底轮询时再派发，不再零延迟空转。纯决策测试 `arc70_overdue_retry_deadline_dispatches_once_then_waits`。2026-11-24 本机 macOS、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host` 65 个目标 903 通过、0 失败、3 忽略，`cargo clippy … --all-targets -D warnings` 与 `cargo fmt --check` 通过。监视循环本身需要 `AppHandle`，没有集成测试。
+
+### ARC-71（P2，In progress）：下载时段开启或关闭计划功能时不派发排队任务（R29-A04）
+
+- **证据／影响**：`check_schedule_preemption` 在窗口开启与计划功能关闭两个分支只调用 `resume_schedule_paused_tasks`，后者仅在确实恢复了任务时才派发。窗口关闭期间新加的任务在窗口开启后保持排队，直到其他事件触发派发。
+- **修复合同**：窗口处于开启状态或计划功能被关闭时，监视器都请求一次派发（不在逐任务运行时锁下等待派发）。
+- **验收**：窗口关闭时加入的任务在窗口开启后的下一次监视检查中开始下载；关闭计划功能后同样开始。
+- **2026-11-24 实现**：`check_schedule_preemption` 在窗口开启与计划功能关闭两个分支都调用 `dispatch_detached`。该函数需要 `AppHandle` 与 Tauri 状态，没有自动化测试；待真实应用中验证「窗口关闭时加入的任务在开启后开始」后再更新为 Fixed locally。
+
+### ARC-72（P2，In progress）：可撤销的退出请求永久终止后台循环（R29-A05）
+
+- **证据／影响**：`prepare_app_relaunch` 置 `quit_requested=true`，排空超时、关机命令失败、睡眠／休眠、更新安装失败会经 `cancel_prepared_app_relaunch` 置回 `false`。重试监视器、计划监视器、桌面状态监视器、请求诊断清理、WAL 检查点监视器、剪贴板监视器和浏览器桥在看到 `true` 时已返回，且只启动一次。睡眠唤醒或更新失败后，自动重试、计划窗口、剪贴板与浏览器交接全部停止工作，直到重启应用。与 `ARC-63` 「安装失败后恢复调度」的验收不符。
+- **修复合同**：`quit_requested` 继续作为派发闸门；长生命周期循环只在不可撤销的终止退出阶段返回，排空进行中时等待，撤销后继续。
+- **验收**：模拟睡眠动作与更新安装失败后，自动重试、计划窗口、剪贴板监视与浏览器桥仍然工作；真正退出时各循环有界退出。
+- **2026-11-24 实现**：新增 `AppLifecycle::exit_committed`（仅 `ExitDraining`／`ExitReady` 为真）。重试监视器、计划监视器、桌面状态监视器、请求诊断清理、WAL 检查点监视器、剪贴板监视器与浏览器桥只在退出已提交时结束；仅 `quit_requested` 时暂停本轮工作并继续运行（桌面监视器仍释放传输活动断言，以免阻止睡眠）。单测 `lifecycle_tests::only_a_claimed_exit_is_committed` 覆盖重启排空可撤销、退出不可撤销。各循环在撤销后继续工作需要真实应用（睡眠唤醒、更新安装失败）验证，尚无自动化。
+
+### ARC-73（P3，Open）：退出、更新、睡眠排空的任务停在 Paused，启动自动恢复不覆盖（R29-A06）
+
+- **证据／影响**：生命周期排空取消令牌后，收敛分支写成普通 `Paused`，不留原因事件；启动时 `reset_interrupted_tasks` 只处理 `downloading`／`retrying`。`auto_resume_on_startup` 的设置说明承诺重新排队上次关闭时正在下载的任务；撤销的排空（睡眠唤醒、更新失败）后原活动任务也停在 `Paused`。是否视为缺陷需要产品确认。
+- **修复合同**：（待产品确认）生命周期排空的暂停带原因标记，启动且开启自动恢复时重新排队；排空被撤销时恢复原活动任务；手动暂停的任务不受影响。
+- **验收**：退出→启动、睡眠→唤醒、更新失败三条路径下原活动任务按设置恢复；手动暂停的任务保持暂停。
+
+### ARC-74（P3，In progress）：`lifecycle_gate` 与逐任务锁获取顺序相反，BT 校验期间阻塞派发（R29-A07）
+
+- **证据／影响**：`start_task` 先取逐任务锁再取 `lifecycle_gate`；`update_torrent_seeding` 与启动时的做种恢复先取 gate 再取逐任务锁，并在 `wait_until_initialized`（最长约 90 秒）期间持有 gate。`start_task` 在全局调度锁下等待 gate，期间所有派发停顿；同一任务 ID 在两侧同时出现时存在死锁时序（未复现）。
+- **修复合同**：全部路径统一锁顺序，且不在 BT 分片校验期间持有 gate。
+- **验收**：做种恢复与做种策略修改期间派发不被阻塞；并发的重启／策略修改与派发不会死锁。
+- **2026-11-24 部分实现**：`update_torrent_seeding` 与启动时的做种恢复改为先取逐任务锁再取 `lifecycle_gate`，与 `start_task` 顺序一致，消除反序死锁的时序。残项：两处仍在 BT 分片校验期间（最长约 90 秒）持有 gate，`start_task` 在全局调度锁下等待 gate 时派发停顿；需要把做种启动改为在 gate 下登记可取消的待启动项，并让 `BtSeedingManager::drain` 等待它。无自动化测试。
+
+### ARC-75（P2，Fixed locally）：准备与启动阶段失败不计入完成轮次（R29-A08）
+
+- **证据／影响**：监督任务的准备失败分支和 `engine_for_task` 失败分支收敛后直接返回，不 `record_failure`，也不调用完成判定；调度层 `handle_start_failure` 同样。若该任务是最后一个活动任务，本轮不判定、完成动作不触发；若其他任务稍后完成，`completion_include_failures=false` 时仍会放行破坏性动作。
+- **修复合同**：所有失败出口共用监督任务尾部：非取消的失败记入本轮，然后执行完成判定。
+- **验收**：准备阶段失败的任务使 `completion_include_failures=false` 的破坏性动作不触发；它作为最后一个任务失败时本轮正常判定。
+- **2026-11-24 实现与本地验收**：监督任务的准备失败与引擎查找失败共用 `settle_early_supervisor_exit`：非取消时先 `record_failure`，再收敛、释放运行时锁，最后执行完成判定并派发。调度层 `handle_start_failure` 返回是否失败了排队行，调度器据此把该任务记入本轮（不在调度锁下判定，由后续排空决定）。回归测试 `arc75_early_supervisor_exit_counts_in_completion_round` 与 `arc75_start_failure_reports_whether_it_failed_the_queued_row`。2026-11-24 本机 macOS、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host` 65 个目标 903 通过、0 失败、3 忽略，`cargo clippy … --all-targets -D warnings` 与 `cargo fmt --check` 通过。
+
+### ARC-76（P2，Fixed locally）：FTP 登录后的控制命令与 SFTP 认证没有超时（R29-A09）
+
+- **证据／影响**：`FTP_CONNECT_BUDGET` 只覆盖拨号、TLS 与登录；探测的 TYPE／SIZE／MDTM、worker 的 TYPE／REST／`retr_as_stream`、收尾的 `finalize_retr_stream`／`abort`／`quit` 无界，创建时探测还传入 `cancel_token: None`。SFTP 的预算只包住 `client::connect`，认证、`channel_open_session`、`request_subsystem` 无界，russh `inactivity_timeout` 默认关闭。NAT 静默丢弃空闲控制连接后任务停在下载中，暂停排空也无法完成。`ARC-26` 只覆盖了 FTP 登录。
+- **修复合同**：每个 FTP 控制操作经共享辅助函数施加超时并与取消令牌竞争；SFTP 认证至子系统启动纳入建连预算。
+- **验收**：fake server 在登录后、`RETR` 应答前、SFTP 认证中分别静默时，任务在预算内以稳定错误码失败，暂停在宽限期内完成。
+- **2026-11-25 实现与本地验收**：FTP 登录后的控制操作（TYPE、SIZE、MDTM、REST、RETR 至初步应答、传输完成应答、ABOR、QUIT、CWD、PWD、MLSD、LIST）都经 `bounded_command`：施加 30 秒命令超时（新稳定码 `ftp_command_timeout`），并与任务取消令牌竞争，暂停时立即返回；`FtpSession` 持有建连时的令牌，创建时探测没有令牌时仍受超时约束。SFTP 的 30 秒建连预算改为覆盖连接重试、握手、认证、会话通道与子系统启动，同样与取消令牌竞争。独立测试进程 `tests/ftp_sftp_hardening.rs` 安装仅调试构建存在的测试钩子（`install_test_remote_control_timeout` 把 FTP／SFTP 控制时限缩短为 3 秒，`install_test_ftps_root` 信任 `tests/fixtures/tls/` 下的一次性测试 CA，发布构建始终使用平台证书校验），不安装内网旁路，每个请求都带只授权 127.0.0.1 的任务策略。回归测试：`arc76_ftp_server_silent_after_login_fails_within_the_command_timeout`（登录后静默，探测以 `ftp_command_timeout` 失败）、`arc76_unanswered_retr_fails_with_a_stable_code`（RETR 不应答，任务在工作线程重试后以 `ftp_command_timeout` 失败）、`arc76_pause_while_retr_waits_for_a_reply_finishes_inside_the_grace`（RETR 等待应答时暂停，1.5 秒内干净停止，远小于命令超时与 5 秒宽限期）、`arc76_sftp_silent_during_authentication_fails_within_the_budget`（SFTP 认证阶段静默，以 `sftp_connect_timeout` 失败）与 `arc76_sftp_cancel_during_authentication_returns_at_once`。换回旧代码后这五个测试都挂起至测试上限。2026-11-25 本机 macOS、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host --no-fail-fast` 66 个目标 991 通过、0 失败、3 忽略，`cargo clippy --locked --all-targets --features native-host -- -D warnings` 与 `cargo fmt --check` 通过。剩余边界：未启用 russh 的 keepalive；SFTP 建连后的 stat／open 请求未在本条另加超时，数据读取沿用既有的空闲超时。
+
+### ARC-77（P1，Fixed locally）：BT 直接写入保存目录并允许覆盖已有文件（R29-F02）
+
+- **证据／影响**：`bt.rs` 以 `overwrite: true`、`output_folder: Some(task.save_dir)` 添加种子；librqbit 9.0.1 在 `allow_overwrite` 时以 `create(true).truncate(false).write(true)` 打开 `save_dir/<种子内相对路径>`，按分片原地写入。创建时规划的不重名路径不传给 librqbit。保存目录已有同名文件（例如 `README.md`）时被种子内容覆盖；同目录两个种子相对路径相同时写同一文件；路径若属于历史中的另一任务，非事务的删除加插入撞上 `idx_task_files_final_path_selected`。与 `ARC-02` 的不覆盖合同不符。
+- **修复合同**：BT 输出不覆盖不属于本任务的文件：每任务独立输出子目录，或添加前检查冲突并以稳定冲突错误失败；仅续传本任务自己创建的文件时允许覆盖。已有任务的续传路径保持兼容。
+- **验收**：保存目录预置同名文件时，原文件字节不变；两个同相对路径种子不互相写入；既有 BT 任务续传与做种不回归。
+- **2026-11-25 实现与本地验收**：librqbit 在 `add_torrent` 时（无论是否暂停）就以 `create(true).truncate(false)` 打开种子内全部文件，因此保护放在自有存储层 `bt_storage::OwnedStorage::init`：首次运行的任务以 `create_new` 逐个占用种子路径，任何一个已存在（用户文件或另一个种子的文件）即撤销本次已创建的文件与目录，并以稳定码 `bt_output_conflict`（不可重试）失败，librqbit 不会打开该文件；已运行过的任务（缓存的种子 blob 存在，或旧版本留下的已下载字节）按续传复用自己的文件。缓存 blob 改为在添加成功后立即写入，之后任一步骤失败都不会让下次运行把本任务的文件当成别人的；librqbit 自身初始化失败时也撤销占用。顺带修复做种路径：做种添加未指定输出目录，多文件种子被 librqbit 放进 `<save_dir>/<种子名>/` 子目录，打开并创建任务从未写过的文件且校验必然失败；现与下载使用同一目录。新增稳定码 `bt_output_conflict`、`bt_unsafe_path`（仅 `en`、`zh-CN`）。回归测试：存储层真实 librqbit 会话 `arc77_fresh_torrent_never_opens_a_users_file`、`arc77_second_torrent_with_the_same_path_is_rejected_and_rolled_back`、`arc77_resume_reuses_this_tasks_files_in_place`；引擎层 `arc77_new_task_fails_instead_of_opening_an_existing_file`（换回旧代码后任务打开用户文件并挂起至 20 秒超时）、`arc77_task_that_already_ran_resumes_its_own_file`、`arc77_multi_file_seeding_uses_the_folder_the_download_wrote`（去掉输出目录后做种校验失败）；既有 `bt_seeding.rs` 做种测试通过。2026-11-25 本机 macOS、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host --no-fail-fast` 65 个目标 965 通过、0 失败、3 忽略，`cargo clippy --locked --all-targets --features native-host -- -D warnings` 与 `cargo fmt --check` 通过。`pnpm typecheck`、`pnpm lint`、`pnpm check:i18n --stable-only` 通过，`pnpm test:frontend` 86 文件 530 通过。行为变化：新任务不能再接管保存目录中已有的同名完整文件，需移走文件或换目录；旧版本中只创建过空文件、既无 blob 也无已下载字节的任务会与自己的文件冲突一次。会话按任务隔离（`ARC-12`），占用模式在会话创建时传给存储工厂。未在 Windows 与真实种子上验证。
+
+### ARC-78（P1，Fixed locally）：SFTP 续传不核对临时文件，产出含空洞的「已完成」文件（R29-F03）
+
+- **证据／影响**：`prepare_task_for_download` 对 SFTP 在 `segment_resume_error` 之前提前返回，而后者是 `temp_file_missing` 与 `temp_file_smaller_than_progress` 的唯一来源；SFTP 引擎只在所有分段都无进度时重置临时文件，worker 以不截断方式打开并定位到 `downloaded_until` 继续写，完成只按记账判断。暂停后临时文件被删或截断再恢复，每个分段已记账的区间为零字节，文件长度正确，任务标记完成。FTP 与 HTTP 在同样情况下报错。
+- **修复合同**：SFTP 续传在引擎启动前执行与 HTTP／FTP 相同的临时文件存在性与长度检查，以稳定错误码阻断并提供重新开始入口。
+- **验收**：已有进度的 SFTP 任务在临时文件缺失、被截断时恢复，返回 `temp_file_missing`／`temp_file_smaller_than_progress` 而不是完成；无进度时照常从头开始。
+- **2026-11-24 实现与本地验收**：`prepare_task_for_download` 不再对 SFTP 提前返回，SFTP 经过 `segment_resume_error` 的临时文件存在性与长度检查后返回，仍跳过 HTTP／FTP 的远端探测与单分段进度采纳（远端身份由引擎内 ARC-42 检查）。`prepare_task_for_download` 与 `fail_task_and_segments` 改为泛型事件目标以便无界面测试。回归测试 `arc78_sftp_resume_requires_an_intact_temp_file` 覆盖缺失、截断与完好三种情形，去掉修复后失败。2026-11-24 本机 macOS、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host` 65 个目标 903 通过、0 失败、3 忽略，`cargo clippy … --all-targets -D warnings` 与 `cargo fmt --check` 通过。未连接真实 SFTP 服务器验证。
+
+### ARC-79（P3，Fixed locally）：备份恢复的较小问题（R29 审阅 6.6 节）
+
+- **证据／影响**：`read_backup_file` 在检查魔数前把整个文件读入内存且无上限，跨卷回退的校验把源和目标各完整读入一次；`sqlite:{path}?mode=…` 用 `path.display()` 直接拼接，路径含 `?`、`#`、`%` 时解析错误（活动数据库连接同样）；预览把备份物化到共享临时目录下的可预测文件名。
+- **修复合同**：先校验魔数与大小上限再流式读取；数据库连接用结构化选项构造路径；预览物化使用每次随机且仅当前用户可访问的位置。
+- **验收**：超大或非备份文件快速拒绝且内存有界；路径含 `?#%` 的数据目录可正常打开与恢复；预览文件名不可预测。
+- **2026-11-25 实现与本地验收**：`read_backup_file` 先读 9 字节头校验魔数与格式版本，再按文件长度检查 1 GiB 上限（`MAX_BACKUP_FILE_BYTES`，稳定码 `backup_too_large`）、1 MiB 清单上限与声明的载荷长度，全部一致后才分配并读取载荷，解析也不再整份复制一次。导出时数据库快照超过上限即以同一错误码拒绝写出，保证导出的备份都能恢复。跨卷回退的复制校验改为 1 MiB 分块比较。所有 SQLite 连接（活动库 `open_pool`、恢复前快照校验、备份物化、路径策略、重映射、子集恢复、恢复报告）改用 `SqliteConnectOptions::filename` 构造，不再拼接 `sqlite:{path}?mode=…`。物化副本（预览、子集、整库恢复）使用 UUID 随机名，以 `create_new` 独占创建，Unix 上权限 0600（SQLite 日志沿用同一权限），失败时连同日志一起删除。回归测试：`arc79_oversized_or_foreign_files_are_rejected_before_they_are_read`（1 GiB＋1 字节的稀疏文件：带备份头报 `backup_too_large`，非备份报 `backup_invalid_magic`；载荷长度字段为 `u64::MAX` 报 `backup_corrupt`；换回旧代码后整个文件被读入并报 `backup_corrupt`）、`arc79_data_directory_with_url_characters_opens_and_restores`（数据目录名含 `?#%25`，连接、物化、路径策略检查、待恢复替换都成功且目录中无多余文件；换回旧代码后连接即失败）、`arc79_preview_copy_is_private_and_unpredictable`（两次物化名称不同、为 UUID、权限 0600；旧代码为时间戳名）、单元测试 `arc79_chunked_comparison_matches_a_full_comparison`。2026-11-25 本机 macOS、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host --no-fail-fast` 65 个目标 974 通过、0 失败、3 忽略，`cargo clippy --locked --all-targets --features native-host -- -D warnings` 与 `cargo fmt --check` 通过。剩余边界：导出侧的上限检查需要 `AppHandle`，没有自动化测试；数据库超过约 1 GiB 时无法导出（导出时明确报错）；Windows 上物化副本依赖用户临时目录的 ACL，未在 Windows 验证。
+
+### FUN-42（P1，Fixed locally）：DASH 分片 fMP4 产出空文件却标记完成，并删除已下载的分片（R29-F01）
+
+- **证据／影响**：`write_ffconcat` 把 init 段和每个媒体分片各写成一行 `file`；ffmpeg concat demuxer 单独打开只含 `styp/moof/mdat` 的分片失败后视为输入结束，退出码仍为 0；引擎只看退出码，随即发布并删除暂存目录。2026-11-24 本机 ffmpeg 9.0.2 复现：3 个分片的 fMP4 DASH 按引擎方式封装得到 261 字节、0 帧，按字节拼接的对照组得到 150 帧。任何带独立初始化段的 DASH（分片 DASH 的标准形态）都触发；重新下载重复同样结果。与 `FUN-12`、`FUN-24` 的端到端验收不符。
+- **修复合同**：每条轨道先把 init 段与媒体分片按序按字节拼成单一 fMP4 再交给 ffmpeg；发布前校验输出（至少包数或时长与输入相符），校验通过才删除暂存目录。输出校验与 `FUN-47` 共用。
+- **验收**：由 ffmpeg 实际切片生成的 init＋m4s 夹具端到端下载，输出帧数与源一致；构造损坏分片时任务失败且暂存保留。
+- **2026-11-25 实现与本地验收**：`prepare_dash_track_input` 对带 init 段且首个媒体分片不是独立文件（不以 `ftyp`／EBML 头开始）的轨道，按序把 init 与全部分片字节拼成一个输入交给 ffmpeg；自包含分片（含整文件 SegmentBase）仍走 ffconcat 且不再重复列出 init 段。拼接副本在封装后删除。封装后 `media_check::check_remux_output` 校验输出：必须有正时长的 `mvhd`，输出不小于输入媒体字节的一半，且每条映射轨道（`mdhd`）不短于清单时长的 75%；不通过时删除临时输出、保留暂存并以 `dash_output_incomplete` 失败。逐轨比较是必要的：实测损坏一个视频 `moof` 时 ffmpeg 跳过该分片仍退出 0，音频占大头时总大小只降到 91%。为让逐轨比较成立，两个夹具把虚报的 `PT10S` 改为真实的 `PT1S`。回归测试使用 ffmpeg dash 封装器实际切出的 init＋m4s 音视频夹具：`fun42_fragmented_init_and_m4s_dash_keeps_every_frame`（75 帧全部保留，恢复旧 ffconcat 路径后以 261 字节、无时长失败）、`fun42_corrupt_fragment_fails_the_output_check_and_keeps_staging`，以及 `media_check` 的单元测试。2026-11-25 本机 macOS、ffmpeg 9.0.2、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host` 65 个目标 940 通过、0 失败、3 忽略，`cargo clippy --locked --all-targets --features native-host -- -D warnings` 与 `cargo fmt --check` 通过。未用真实 CDN 的 DASH 源验收。
+
+### FUN-43（P1，Fixed locally）：XML 实体未处理，带 `&amp;` 的 URL 被截断或原样发出（R29-F04）
+
+- **证据／影响**：quick-xml 0.41 把实体引用作为独立的 `Event::GeneralRef` 发出并把前后文本拆成两个 `Event::Text`；`metalink.rs`、`dash.rs`、`webdav.rs` 只处理 `Text`，属性值从不反转义。Metalink 的 `…?file=x.iso&amp;mirror=2` 被存为截断的 URL；DASH 签名模板带字面 `&amp;` 发出返回 403，`<BaseURL>` 每次事件覆盖只剩最后一段；WebDAV 的 href 与显示名被截断为实体之后的部分。
+- **修复合同**：共用函数在元素结束前累积 `Text` 与 `GeneralRef`（预定义实体与字符引用）；属性值统一经过反转义。
+- **验收**：三处各有含 `&amp;` 与字符引用的夹具，解析结果与反转义后的值一致。
+- **2026-11-25 DASH 部分**：新增 `download/xml_text.rs`：`XmlText` 跨 `Text`／`CData`／`GeneralRef` 事件拼接元素文本（预定义实体与字符引用均解析，未声明实体原样保留，整体去首尾空白），`find_attribute`／`attribute_value` 返回反转义后的属性值。DASH 解析器改用它，并去掉 `trim_text`（逐段修剪会吞掉实体两侧的空格）。回归测试 `fun43_entities_in_templates_and_base_urls_are_unescaped`、`fun43_text_is_assembled_across_entity_references`、`fun43_attribute_values_are_unescaped`。2026-11-25 本机 macOS、ffmpeg 9.0.2、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host` 65 个目标 940 通过、0 失败、3 忽略，`cargo clippy --locked --all-targets --features native-host -- -D warnings` 与 `cargo fmt --check` 通过。Metalink 与 WebDAV 尚未接入该模块（阶段 G3）。
+- **2026-11-25 Metalink／WebDAV 部分**：`metalink.rs` 与 `webdav.rs` 改用 `xml_text` 并去掉 `trim_text`：Metalink 的 `size`／`hash`／`url` 与 WebDAV 的 `href`／`displayname`／`getcontentlength`／`getcontenttype` 跨 `Text`／`CData`／`GeneralRef` 拼接后整体去首尾空白；`file` 的 `name`、`url` 的 `priority`／`preference`／`location` 等属性经 `find_attribute` 反转义。回归测试 `fun43_entities_in_urls_names_and_hashes_are_unescaped`（Metalink；把测试放回旧解析器后失败，文件名停留在 `Tom &amp; Jerry &#8212; S01.iso`）、`fun43_multistatus_entities_and_raw_percent_names_parse`（WebDAV 单元）与 `fun51_directory_probe_survives_raw_percent_display_names`（WebDAV 目录探测集成，`href` 中 `&amp;` 两侧的文本都保留）。三处解析器均已接入，本条改为 Fixed locally。2026-11-25 本机 macOS、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host --no-fail-fast` 65 个目标 948 通过、0 失败、3 忽略，`cargo clippy --locked --all-targets --features native-host -- -D warnings` 与 `cargo fmt --check` 通过。未连接真实 WebDAV 服务器或 Metalink 镜像。
+
+### FUN-44（P1，Fixed locally）：Metalink 输出文件名与清单不一致时丢失全部镜像（R29-F05）
+
+- **证据／影响**：`persist_metalink_probe` 用规划后的 `relative_path` 匹配清单内的 `name`，匹配不上就 `continue`，该文件的镜像和校验和不入库，下载时以 `metalink_no_resources` 永久失败。单文件时规划名就是对话框里的文件名；多文件时是不重名规划结果。保存目录已有同名文件、用户改名、单文件名带目录、名字含会被清洗的字符都会触发。
+- **修复合同**：清单内的文件标识（下标）随规划流程传递，入库按标识匹配。
+- **验收**：经过 `create_task` 的测试覆盖重名、改名、带目录与需清洗的名字，镜像与校验和全部入库并下载成功。
+- **2026-11-25 实现与本地验收**：`persist_metalink_probe` 改为按位置配对清单文件与任务文件行：探测按清单顺序列出文件，`task_file_records_from_probe` 按同一顺序为每个文件规划一行（文档注释写明这一顺序约束）；两边数量不等时以 `metalink_invalid_manifest` 失败，不再静默跳过。回归测试经 `create_task_headless` 创建并实际下载：`fun44_single_file_renamed_deduplicated_and_sanitised_keeps_mirrors`（清单名 `dir/report?.bin`，对话框改名为已存在的 `renamed.bin`，规划为 `renamed (1).bin`）与 `fun44_multi_file_planned_names_keep_their_mirrors`（`set/b?.bin` → `set/b_.bin`，已存在的 `set/c.bin` → `set/c (1).bin`）。两个测试断言每行都有 2 个镜像和 1 个校验和、下载后校验和为 Verified、已存在的用户文件未被改动；换回旧 `create.rs` 后两个测试都在「lost its mirrors」断言处失败。2026-11-25 本机 macOS、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host --no-fail-fast` 65 个目标 948 通过、0 失败、3 忽略，`cargo clippy --locked --all-targets --features native-host -- -D warnings` 与 `cargo fmt --check` 通过。修复只作用于新建任务；此前因此失败的任务没有镜像行，需要重新创建。
+
+### FUN-45（P1，Fixed locally）：`#EXTINF:-1` 使 HLS 校验 panic 且探测命令不返回，时长校验拒绝常见列表（R29-F06）
+
+- **证据／影响**：`hls/playlist.rs` 用 hls_m3u8 0.7.0 做语法校验，后者对 `EXTINF` 直接 `Duration::from_secs_f64`，负数、`nan`、`inf` panic。探测路径没有 `catch_unwind`：Tauri 异步命令的 resolver 被丢弃而不回复，前端 `runCommand` 无超时，新建对话框一直停在探测中；`create_task` 对 HLS 总是重新探测，`import_urls` 一条坏 URL 卡住整批。下载路径由调度器 `catch_unwind` 转为失败。同一校验要求取整后的 `EXTINF` 不超过 `TARGETDURATION`，`TARGETDURATION:6` 配 `EXTINF:6.5` 以不可重试的 `hls_invalid_playlist` 失败，点播与直播都受影响。`#EXTINF:-1,` 是 IPTV 列表的常见写法。
+- **修复合同**：探测与下载都不会因清单内容 panic；时长异常值被钳制或以稳定错误码拒绝；不以超出规范容差的严格目标时长校验拒绝可播放列表。
+- **验收**：`#EXTINF:-1,`、`nan`、超出目标时长的列表在探测与下载路径都有界返回，探测命令必定应答。
+- **2026-11-25 实现与本地验收**：媒体播放列表改由本模块的 `parse_media_playlist` 校验，不再经过 hls_m3u8；主播放列表仍用 hls_m3u8，放在 `catch_unwind` 内。`EXTINF` 为负、`nan`、`inf` 时时长记为 0，上限 24 小时，避免后续毫秒求和溢出；不再按取整后的 TARGETDURATION 拒绝列表。探测统一经 `unwind_safe_probe`（`EngineRegistry::probe` 与两处直接调用），任何解析器 panic 变成 `unknown_error` 并必定应答。回归测试：`fun45_unknown_length_extinf_probes_and_downloads`（`#EXTINF:-1,` 列表在 30 秒内探测成功并完整下载 75 帧；恢复 hls_m3u8 校验后以 `value is negative` panic 失败）、`fun45_unusable_extinf_values_parse_without_panicking`、`fun45_extinf_beyond_target_duration_is_playable`、`fun45_panicking_probe_becomes_a_stable_error`。2026-11-25 本机 macOS、ffmpeg 9.0.2、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host` 65 个目标 940 通过、0 失败、3 忽略，`cargo clippy --locked --all-targets --features native-host -- -D warnings` 与 `cargo fmt --check` 通过。前端 `runCommand` 仍无超时，本条只保证后端必定应答。
+
+### FUN-46（P2，Fixed locally）：HLS 直播不读 `EXT-X-DISCONTINUITY-SEQUENCE`（R29-F07）
+
+- **证据／影响**：`playlist.rs` 每次拉取都从 0 计数断点；去重键 `(disc, media)`、文件名 `seg-{disc}-{media}.ts`、唯一索引与输出排序都含此计数。带断点标记的分片滑出窗口后，剩余分片被当作新分片重新下载并排到前面，带广告断点的录制重复且乱序。
+- **修复合同**：断点计数以 `EXT-X-DISCONTINUITY-SEQUENCE` 为起点；直播去重以媒体序号为准。
+- **验收**：模拟断点滑出窗口的直播，输出分片不重复、顺序正确。
+- **2026-11-25 实现与本地验收**：`parse_media_playlist` 以 `EXT-X-DISCONTINUITY-SEQUENCE` 为断点计数起点。直播去重改为按媒体序号的 `SeenSegments`，并以本次列表中第一个已知分片为锚重新编号新分片，没有重叠时编号不低于已存最新分片，因此不发布该标签的服务器也不会重复下载或乱序。已完成分片与缺口按媒体序号载入；外部直播轨道共用同一逻辑。回归测试 `fun46_discontinuity_leaving_the_window_neither_duplicates_nor_reorders`（模拟断点滑出窗口和窗口跳跃，服务器发布与不发布该标签两种情形，逐次轮询比较入库分片和输出排序）、`fun46_discontinuity_numbering_starts_at_the_declared_sequence`、`fun46_restored_segments_seed_the_index`。2026-11-25 本机 macOS、ffmpeg 9.0.2、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host` 65 个目标 940 通过、0 失败、3 忽略，`cargo clippy --locked --all-targets --features native-host -- -D warnings` 与 `cargo fmt --check` 通过。验收为单元级轮询模拟，没有对真实直播源做端到端录制。
+
+### FUN-47（P2，Fixed locally）：ffmpeg 退出码是唯一成功判定，分片内容不校验（R29-F08）
+
+- **证据／影响**：`ffmpeg.rs` 的 `run_cancellable` 只看退出码；HLS、DASH 封装都经过它，以 `-loglevel error` 运行且无 `-xerror`。分片下载只看 2xx，HTML 错误页被接受为分片；封装丢帧后任务完成、暂存被删。无 ffmpeg 的 TS 回退路径和 AES-128 填充校验是仅有的部分防线。
+- **修复合同**：下载时校验分片魔数或内容类型；发布前比对输出时长或包数与清单总时长；校验失败保留暂存并以稳定错误码失败。
+- **验收**：某分片返回 200＋HTML 时任务失败且暂存保留；正常 TS 与 fMP4 输出不回归。
+- **2026-11-25 实现与本地验收**：新增 `download/media_check.rs`。DASH 每个音视频分片下载后检查内容：任何分片拒绝 HTML／XML 错误页；整资源请求（非字节范围）还须是 ISO BMFF（顶层 box 恰好铺满文件）、MPEG-TS 或 WebM。HLS 分片在 AES 解密后拒绝错误页（HLS 分片格式更多样，只做错误页判定）。不合格时以可重试的 `dash_segment_invalid`／`hls_segment_invalid` 进入分片重试，最终失败时任务保留该码，直播且允许缺口时按缺口记录。输出校验与 `FUN-42` 共用；HLS 只对无断点的点播列表比较输出时长与 `EXTINF` 合计（直播可在任意处结束、断点会重置时间戳），其余只要求输出有可播放内容；失败码 `hls_output_incomplete`。未加 `-xerror`：实测它会把自包含 MP4 拼接中无害的音频 DTS 重叠变成失败。回归测试：`fun47_html_segment_fails_the_task_and_keeps_staging`（DASH）、`fun47_hls_html_segment_fails_the_task_and_keeps_staging`、`fun47_unreadable_hls_segments_fail_the_output_check`、`fun47_checked_hls_vod_keeps_every_frame`（正常 TS 输出 75 帧不回归），夹具由 ffmpeg 切片生成。新增 5 个稳定错误码已加入 en／zh-CN。2026-11-25 本机 macOS、ffmpeg 9.0.2、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host` 65 个目标 940 通过、0 失败、3 忽略，`cargo clippy --locked --all-targets --features native-host -- -D warnings` 与 `cargo fmt --check` 通过；`pnpm typecheck`、`pnpm lint`、`pnpm check:i18n --stable-only` 通过，`pnpm test:frontend` 86 个文件 530 项通过。
+
+### FUN-48（P2，Fixed locally）：HLS 外部轨道 URL 末段相同时共用暂存目录（R29-F09）
+
+- **证据／影响**：`safe_name` 只取 URL 最后一段，`audio/en/prog_index.m3u8` 与 `audio/es/prog_index.m3u8` 映射到同一目录与同名分片，后者覆盖前者；`prepare_hls_extra_inputs` 取首个匹配，两条轨道得到同一语言标签。界面允许多选轨道。
+- **修复合同**：轨道暂存目录名由完整 URL 的散列或轨道目录中的稳定下标决定。
+- **验收**：同时选择两条末段相同的音轨，输出包含两条内容与语言各自正确的轨道。
+- **2026-11-25 实现与本地验收**：轨道暂存目录名改为「可读末段（最多 48 字符）＋完整 URL 的 SHA-256 前 8 字节」，语言查找使用同一函数，两条末段相同的轨道不再共用目录和语言。用 SHA-256 而非 `DefaultHasher`，保证跨构建稳定；升级前已有的轨道暂存目录不再被沿用。回归测试 `fun48_renditions_with_the_same_file_name_keep_their_own_content_and_language`：同时选择 `audio/en/prog_index.m3u8`（3 秒）与 `audio/es/prog_index.m3u8`（2 秒），输出两条音轨分别为 eng 3 秒、spa 2 秒；恢复旧命名后得到两条 eng 2 秒音轨。2026-11-25 本机 macOS、ffmpeg 9.0.2、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host` 65 个目标 940 通过、0 失败、3 忽略，`cargo clippy --locked --all-targets --features native-host -- -D warnings` 与 `cargo fmt --check` 通过。
+
+### FUN-49（P2，Fixed locally）：HLS 外部轨道没有跨会话状态（R29-F10）
+
+- **证据／影响**：直播轨道的 `seen`／`completed` 每个会话从空开始，暂停时不写轨道播放列表，收尾只列出最后一个会话的分片，早先文件成为孤儿；暂停状态下收尾在无 `local.m3u8` 时失败。点播轨道计划不持久化，`download_hls_segment` 不跳过已完成文件，每次恢复整条重下。与 `FUN-10` 的验收不符。
+- **修复合同**：轨道分片状态持久化（追加迁移或每轨清单），恢复时据此重建；暂停时写出轨道播放列表。
+- **验收**：直播录制暂停再恢复后输出包含全部会话的音轨；点播恢复不重下已完成分片。
+- **2026-11-25 实现与本地验收**：每条外部轨道在暂存目录追加写 `segments.jsonl`，每个分片完成即记一行（文件名、时长、断点、媒体序号），没有新增迁移。读取时跳过残缺行、非本目录文件名和已不存在的文件。点播轨道恢复时跳过已记录的分片；直播轨道以记录初始化 `seen` 与 `completed`，收尾包含全部会话；暂停状态下收尾按记录重建轨道播放列表。与修复合同的差异：没有在每个暂停点写出 `local.m3u8`，而是在收尾时由记录生成，效果相同。回归测试：`fun49_resumed_vod_track_reuses_finished_segments`（已完成分片只请求一次，输出音轨完整 3 秒）、`fun49_live_track_keeps_every_session_after_pause_and_resume`（两次会话共 4 秒音频；不读记录时只剩 2 秒）、`fun49_finishing_a_paused_recording_rebuilds_its_track`（不重建时以 `Selected track has no local recording` 失败）、`fun49_track_state_survives_and_rejects_bad_entries`。2026-11-25 本机 macOS、ffmpeg 9.0.2、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host` 65 个目标 940 通过、0 失败、3 忽略，`cargo clippy --locked --all-targets --features native-host -- -D warnings` 与 `cargo fmt --check` 通过。
+
+### FUN-50（P2，Fixed locally）：DASH 丢弃上层 `BaseURL` 和继承的分段寻址（R29-F11）
+
+- **证据／影响**：`dash.rs` 在 Representation 开始时清空 `current_base_url`，MPD／Period／AdaptationSet 层的 `BaseURL` 丢失；Representation 层 `BaseURL` 只用于 `SegmentBase`。AdaptationSet 层的 `SegmentTemplate` 只在 Representation 打开时应用而被丢弃，空 base 经 `join("")` 解析为 MPD 自身，引擎把 MPD 当作分片下载；探测的 `validate_track_catalog` 不拒绝。与 `FUN-12` 的「未支持清单不生成残缺文件」不符。
+- **修复合同**：按层维护 `BaseURL` 栈并继承分段寻址；无法解析出分段地址时以 `dash_invalid_manifest` 拒绝。
+- **验收**：多层 `BaseURL` 与 AdaptationSet 层模板的夹具解析出正确分片 URL；无寻址信息的清单在探测时被拒绝。
+- **2026-11-25 实现与本地验收**：解析器按 MPD／Period／AdaptationSet／Representation 四层记录 `BaseURL`（每层只用第一个，其余视为不轮换的 CDN 备选），逐层相对解析后作为分片地址的基准。`SegmentTemplate` 按属性逐层继承，下层覆盖上层；Representation 自己的 `SegmentBase` 优先于只继承来的模板。继承来的模板通常含 `$RepresentationID$`，因此现在会代入 `$RepresentationID$`、`$Bandwidth$`、`$Bandwidth%0Nd$`（ID 含 `$` 时不代入，由模板校验拒绝）；`$Time$` 等其余标识仍不支持。空元素展开为 Start＋End，自闭合的 `<Representation …/>` 不再被丢弃。没有任何寻址信息，或 BaseURL 解析为目录时，探测以 `dash_invalid_manifest` 拒绝，不再把 MPD 本身当分片下载。回归测试 `fun50_base_urls_resolve_through_every_level`、`fun50_adaptation_set_template_is_inherited_per_representation`、`fun50_representation_without_addressing_is_rejected_at_probe`、`fun50_representation_vars_are_substituted_safely`；既有 DASH 集成测试全部通过。2026-11-25 本机 macOS、ffmpeg 9.0.2、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host` 65 个目标 940 通过、0 失败、3 忽略，`cargo clippy --locked --all-targets --features native-host -- -D warnings` 与 `cargo fmt --check` 通过。
+
+### FUN-51（P2，Fixed locally）：WebDAV 显示名可使目录探测 panic（R29-F12）
+
+- **证据／影响**：`percent_decode_lossy` 按字节下标切片，被用于原始 `displayname` 文本；`100%完成.txt` 使切片落在多字节字符中间而 panic，`bounded_probe` 不捕获，探测命令任务终止。
+- **修复合同**：百分号解码在字节上进行，非法序列原样保留。
+- **验收**：含 `%` 后接多字节字符的显示名探测成功且名称正确。
+- **2026-11-25 实现与本地验收**：`webdav.rs` 的 `percent_decode_lossy` 改为逐字节解码：只有 `%` 后接两个十六进制数字才解码，其余原样保留（旧实现按字节下标切片 `&str`，还接受 `%+1` 这类带符号的值）。显示名仍按原逻辑做百分号解码。回归测试 `fun51_percent_decoding_never_splits_a_multibyte_character`（单元）与 `fun51_directory_probe_survives_raw_percent_display_names`（经 PROPFIND 207 响应的目录探测，显示名 `100%完成.txt` 原样返回；换回旧 `webdav.rs` 后在切片处 panic）。2026-11-25 本机 macOS、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host --no-fail-fast` 65 个目标 948 通过、0 失败、3 忽略，`cargo clippy --locked --all-targets --features native-host -- -D warnings` 与 `cargo fmt --check` 通过。未连接真实 WebDAV 服务器。
+
+### FUN-52（P2，Fixed locally）：FTP 回退到 LIST 时整行被当作文件名（R29-F13）
+
+- **证据／影响**：`ftp.rs` 对不含分号的行 `split(';').next_back()` 返回整行，空白分隔回退不可达；`probable_file_url` 再把未编码的整行拼入 URL。不支持 MLSD 的服务器上目录浏览不可用；现有测试只断言名字「包含 `a.bin`」。
+- **修复合同**：仅含 `;` 的行按 MLSD 事实解析；LIST 行用结构化解析取名，URL 拼接前百分号编码。
+- **验收**：Unix 与 DOS 风格 LIST 输出解析出精确文件名，候选 URL 可直接下载。
+- **2026-11-25 实现与本地验收**：目录列表按来源命令解析。MLSD 行按 RFC 3659 自行解析：事实在第一个空格前，名称可含 `;` 与空格，跳过 `cdir`／`pdir`；不用 suppaftp 的 MLSD 解析器，它只取最后一个 `;` 之后的文本、遇到未知 type 报错，并按字节截取 `unix.mode`，服务器发送非 ASCII 值时可能 panic。LIST 行用 suppaftp 的 POSIX 与 DOS 解析器取名（符号链接去掉 `-> 目标`），无法解析的行（如 `total 12`）与 `.`／`..` 跳过；候选 URL 对名称按段百分号编码。回归测试：单元 `fun52_listing_lines_yield_exact_names`（Unix、含空格、目录、符号链接、DOS、名称含 `;` 的 MLSD、cdir／pdir）与 `fun52_candidate_urls_round_trip_to_the_listed_name`；集成 `directory_probe.rs` 的 `fun52_list_fallback_yields_exact_names_and_usable_urls`（不支持 MLSD 的服务器，名称精确为 `a.bin` 与 `release notes #1.txt`，探测候选 URL 时服务器收到 `SIZE /pub/release notes #1.txt`；换回旧代码后名称为整行）。2026-11-25 本机 macOS、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host --no-fail-fast` 66 个目标 991 通过、0 失败、3 忽略，`cargo clippy --locked --all-targets --features native-host -- -D warnings` 与 `cargo fmt --check` 通过。
+
+### FUN-53（P3，Fixed locally）：SFTP 的 RSA 密钥使用 SHA-1 签名，PEM 私钥无法加载（R29-F14）
+
+- **证据／影响**：`sftp.rs` 以 `PrivateKeyWithHashAlg::new(key, None)` 认证，russh 对 RSA 的 `None` 即 `ssh-rsa`（SHA-1），OpenSSH 8.8 起默认拒绝；`best_supported_rsa_hash()` 未被调用。私钥只经 `from_openssh` 加载，传统 PEM 格式 RSA 私钥被拒绝。用户只看到 `sftp_auth_failed`。
+- **修复合同**：RSA 认证协商 `rsa-sha2-256/512`，服务器未声明扩展时默认 SHA-256；支持常见 PEM 私钥格式或给出明确错误码。
+- **验收**：RSA 私钥对仅允许 `rsa-sha2-*` 的服务器认证成功。
+- **2026-11-25 实现与本地验收**：私钥改由 `russh::keys::decode_secret_key` 读取，支持 OpenSSH、PKCS#1、PKCS#8（含加密）、旧式加密 PEM 与 PuTTY；无法读取时以新稳定码 `sftp_private_key_invalid`（不可重试）失败，不再混在 `sftp_auth_failed` 中。RSA 公钥认证按服务器 `server-sig-algs` 选用最强的 `rsa-sha2-*`，服务器未发送该扩展时默认 `rsa-sha2-256`，只有服务器只列出 `ssh-rsa` 时才用 SHA-1。回归测试：单元 `fun53_rsa_keys_sign_with_sha2`（选择逻辑）与 `fun53_pem_private_keys_load_and_bad_keys_have_a_stable_code`；集成 `sftp_engine.rs` 的 `fun53_pem_rsa_private_keys_authenticate`（`tests/fixtures/ssh/` 下一次性测试密钥的 PKCS#1 与 PKCS#8 形式对 russh 测试服务器认证成功，密码故意错误，只能经密钥成功；换回旧代码后解析失败）。2026-11-25 本机 macOS、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host --no-fail-fast` 66 个目标 991 通过、0 失败、3 忽略，`cargo clippy --locked --all-targets --features native-host -- -D warnings` 与 `cargo fmt --check` 通过。剩余边界：russh 服务端不向回调暴露签名算法，测试服务器无法拒绝 `ssh-rsa`，「仅允许 rsa-sha2-* 的服务器」只由选择逻辑的单元测试覆盖，未对真实 OpenSSH 8.8+ 服务器验证。
+
+### FUN-54（P3，Fixed locally）：BT 多文件进度按下标错位（R29-F15）
+
+- **证据／影响**：`bt_file_progress_updates` 把 `file_progress[i]` 对到数据库第 i 行；数据库按 `relative_path` 排序，librqbit 按种子内顺序。种子顺序非字典序时，下载期间文件显示别的文件的字节数和完成状态，完成时才被纠正。唯一测试的文件名预先排好序。与 `ARC-13` 的验收不符。
+- **修复合同**：持久化种子内文件下标并按下标映射。
+- **验收**：种子内顺序为 `[z.bin, a.bin]` 时逐文件进度与完成状态正确。
+- **2026-11-25 实现与本地验收**：`bt_file_progress_updates` 改为按种子内文件路径映射：`file_progress[i]` 对应种子第 i 个文件，用与 `persist_torrent_details` 相同的清洗后路径找到数据库行。未新增数据库列：映射来自同一次运行的元数据，与行的建立方式一致，避免一次迁移。回归测试单元 `fun54_progress_follows_torrent_order_not_row_order` 与引擎层 `fun54_file_progress_follows_torrent_order`（种子顺序 `[z.bin, a.bin]`、只有 `z.bin` 完整；换回旧代码后 `a.bin` 显示 16384 字节且为 Completed、`z.bin` 为 0）。2026-11-25 本机 macOS、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host --no-fail-fast` 65 个目标 965 通过、0 失败、3 忽略，`cargo clippy --locked --all-targets --features native-host -- -D warnings` 与 `cargo fmt --check` 通过。
+
+### FUN-55（P3，Fixed locally）：Metalink 跨镜像续传的校验不充分（R29-F16）
+
+- **证据／影响**：续传判断的是「当前镜像有没有校验器」，不是「磁盘上的字节是不是它写的」。镜像 B 写入 ETag 后失败、无校验器的镜像 A 从头写入 N 字节后中断、下次 B 以自己的 ETag 发 `If-Range` 得到 206，文件成为 A 与 B 字节的拼接；清单无哈希时大小校验通过并发布。与 `FUN-09` 的验收不符。
+- **修复合同**：在临时文件旁记录写入者镜像与其校验器，只有当前镜像与写入者一致时才续传，否则截断重来。
+- **验收**：上述镜像切换序列下不发布拼接文件。
+- **2026-11-25 实现与本地验收**：串行路径在临时文件旁写 `{temp}.writer`（JSON：资源 id 与该镜像下次会发送的 If-Range 值）。只有记录中的镜像就是当前镜像、且校验器一致时才续传，否则清除记录并截断重来。从头写入时依次删除旧记录、截断临时文件、写入新记录并 `sync_all`，然后才写第一个字节：进程崩溃最多留下没有记录的字节（下次重来），不会留下挂在其他镜像记录下的字节。`FUN-09` 的例外保留：存在可信主校验和时仍允许跨镜像续传，由发布前的哈希校验拒绝拼接文件。并行组装前清除记录，发布后删除记录；`artifacts` 把 `.writer` 归为 Metalink 分片类，归属跟随宿主临时文件，任务删除、从头重启与放弃续传的清理会一并删除它。回归测试 `fun55_other_mirror_never_resumes_bytes_it_did_not_write`（复现审阅中的切换序列；换回旧 `metalink.rs` 后发布 `AAAABBBBBB`）、`fun55_same_mirror_resumes_its_own_bytes`（写入者自身仍以 `bytes=4-` 续传），以及 `artifacts` 单元测试与 `storage_artifacts.rs` 中的分类、归属与清理断言。2026-11-25 本机 macOS、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host --no-fail-fast` 65 个目标 948 通过、0 失败、3 忽略，`cargo clippy --locked --all-targets --features native-host -- -D warnings` 与 `cargo fmt --check` 通过。记录放在磁盘上而不是数据库表：它与临时文件一起存在，数据库备份恢复不会让两者对不上。边界：升级前已有的串行临时文件没有记录，没有主校验和时会重下一次；并行路径的各分片本来就取自不同镜像，分片内的镜像切换仍沿用 `FUN-09` 规则，清单没有哈希时无法发现镜像内容不一致。
+
+### FUN-56（P2，Fixed locally）：应用内导出的扩展缺少 `capture-policy.js`，无法加载（R29-F17）
+
+- **证据／影响**：`commands/browser.rs` 的导出文件清单没有 `capture-policy.js`，而 `background.js` 第 2 行用 `importScripts` 加载它；构建脚本的清单是完整的。
+- **修复合同**：导出清单与构建清单一致，且由测试保证每个 `importScripts` 目标都在导出包内。
+- **验收**：应用内导出的扩展可在 Chromium 中加载，测试校验 `importScripts` 目标齐全。
+- **2026-11-25 实现与本地验收**：扩展包文件清单移到 `browser/extension-core/package-files.json`，构建脚本 `scripts/build-browser-extensions.mjs` 读取它，应用内导出经 `include_str!` 编译进同一份清单，两处不再各自维护。清单包含 `capture-policy.js` 与本批新增的 `bridge-auth.js`。回归测试：单元 `fun56_exported_package_contains_every_file_the_extension_loads`（从 `background.js` 取出全部 `importScripts` 目标，从清单模板取出弹窗与选项页，再从这两个页面取出 `src`／`href` 引用，用应用内导出的写包函数生成真实 zip，逐一断言都在包内；换回旧清单后失败，缺 `capture-policy.js`）。2026-11-25 本机 macOS、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host --no-fail-fast` 67 个目标 1001 通过、0 失败、3 忽略，`cargo clippy --locked --all-targets --features native-host -- -D warnings` 与 `cargo fmt --check` 通过。`pnpm test:release-tools` 95＋19 项通过（含新增的 `scripts/extension-bridge-auth.test.mjs`），`pnpm verify:extensions`、`pnpm lint`、`pnpm check:docs` 通过。剩余边界：未在真实浏览器中加载扩展验证。
+
+### SEC-16（P1，Fixed locally）：恢复备份时不校验 schema 对象，触发器可绕过路径策略和恢复后清理（R29-S01）
+
+- **证据／影响**：恢复流程做完整性检查、迁移、密文结构检查和路径策略扫描，都是行级检查；`src-tauri/src` 中没有任何 `sqlite_master` 或 `trusted_schema` 引用，项目迁移不含触发器。恢复后的文件直接成为活动数据库。`settings` 上的 `AFTER UPDATE` 触发器可在 `run_restore_scrub_core` 的 upsert 同一语句里把 `completion_action`／`completion_run_command` 改回攻击者的值（`run_command` 执行时没有确认）；`tasks` 上的 `AFTER UPDATE OF status` 触发器可在下一次状态转移时改写 `final_path`／`temp_path`。另外，`apply_pending_restore_if_any` 在恢复后清理失败时只记警告，启动照常继续。前提是用户恢复了不可信的 `.vibe-backup`。绕过 `SEC-02`、`SEC-09` 与网络授权清理。
+- **修复合同**：恢复时用迁移新建数据库，按显式列逐表拷贝行，备份中的 schema 对象不进入活动数据库；或至少与迁移生成的参考 schema 比对，任何差异都拒绝。打开不可信数据库时 `PRAGMA trusted_schema = OFF`。恢复后清理失败时不采用该恢复。恢复后首次 `run_command` 要求用户重新确认。
+- **验收**：含触发器、视图或额外表的备份被拒绝或其 schema 对象不出现在活动数据库；清理后的设置在任务状态转移后保持；清理失败时保留原数据库。
+- **2026-11-25 实现与本地验收**：备份数据库一律以 `trusted_schema = OFF` 打开（`untrusted_backup_options`／`open_backup_database`，子集恢复挂载备份的活动库连接同样）。`materialize_and_verify_backup_db` 在完整性检查之后、迁移之前拒绝任何触发器、视图与虚拟表：项目迁移不创建这些对象，而迁移会写备份自身的表，触发器会在迁移中执行。迁移之后把 `sqlite_schema` 与内存库按同一迁移生成的参考 schema 逐项比对（类型、名称、所属表、建表 SQL），多出或缺少任何对象都以稳定码 `backup_schema_mismatch` 拒绝并删除物化副本及其日志。`_sqlx_migrations` 表与其索引不参与比对：它由 sqlx 创建，旧版 sqlx 的建表文本不同，其行已由迁移器校验；其上的触发器仍被拒绝。采用合同中「与参考 schema 比对」的方案而非逐表重建：迁移只含建表、`ADD COLUMN`、建删索引，没有改名，旧版本备份迁移后与新库文本一致（有测试）。启动应用待恢复文件时，先对该文件重做 schema 检查并执行清理，成功后才替换活动库；任一步失败即丢弃待恢复文件、保留原库并记错误日志，旧版本已暂存的文件也经过这一检查。清理连接使用回滚日志模式，保证写入留在文件内再改名。`run_command` 的重新确认：清理把 `completion_action` 置为 `notify`、清空 `completion_run_command`，schema 检查保证没有对象能把它们改回，恢复后的库中不存在命令，恢复后首次执行的命令只能是用户在本机设置中重新填写的，因此未另加确认对话框。回归测试（`tests/backup_restore.rs`）：`sec16_backup_schema_objects_the_migrations_did_not_create_are_refused`（settings 触发器、tasks 的 `UPDATE OF status` 触发器、视图、FTS5 虚拟表、多余表、多余索引、缺少迁移索引，逐一被拒且暂存目录不留文件）；`sec16_old_backup_triggers_are_refused_before_migrations_run`（版本 1 备份在 `_sqlx_migrations` 上的 `BEFORE INSERT` 触发器；换回旧代码后该触发器在迁移中执行，报 `sec16 trigger ran`）；`sec16_pending_restore_with_a_trigger_is_discarded_and_live_is_kept`（换回旧代码后待恢复文件被采用，清理之后 `completion_action` 仍为 `run_command`、命令为构造值）；`sec16_failed_scrub_keeps_the_live_database`（只读的待恢复文件使清理失败；换回旧代码后仍被采用）；`sec16_backup_from_an_older_schema_version_is_accepted`（版本 1 备份迁移后与参考 schema 一致，新旧代码均通过）。既有 `backup_restore`、`backup_center`、`secure_metadata` 测试通过。2026-11-25 本机 macOS、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host --no-fail-fast` 65 个目标 974 通过、0 失败、3 忽略，`cargo clippy --locked --all-targets --features native-host -- -D warnings` 与 `cargo fmt --check` 通过。剩余边界：启动时丢弃待恢复文件只写日志，界面没有单独提示，用户看到的是数据未变化；`backup_schema_mismatch` 与备份中心其他错误一样直接显示后端英文消息（备份错误码不在稳定码表中，为原有缺口）。
+
+### SEC-17（P2，Fixed locally）：隐式 FTPS 的数据连接不受网络策略约束（R29-S02）
+
+- **证据／影响**：`ftp.rs` 的隐式 TLS 分支不调用 `apply_passive_proxy`，而它是 PASV 地址经过 `assert_address` 的唯一位置；suppaftp 默认使用服务器返回的 IP（未设 `nat_workaround`）。不带 21 端口的 `ftps://` 默认走隐式分支。恶意服务器回复 `227 (127,0,0,1,…)` 或元数据地址即可让客户端向内网发起 TCP 与 TLS 握手。与 `SEC-12`、`SEC-15` 不符。
+- **修复合同**：所有 FTP 模式经同一被动连接构造路径，PASV 地址按任务策略检查，SOCKS5 同样适用。
+- **验收**：隐式 FTPS fake server 返回私有 PASV 地址时连接被拒绝；授权内网的任务仍可下载。
+- **2026-11-25 实现与本地验收**：`connect_session` 先按模式建立控制连接（明文、显式 FTPS、隐式 FTPS），再统一经 `FtpControl::with_passive_connections` 安装被动连接构造器，之后才登录；构造器对每个 PASV 地址执行 `NetworkPolicy::assert_address`，经 SOCKS5 时同样先检查。隐式分支此前跳过这一步。独立测试进程 `tests/ftp_sftp_hardening.rs` 安装仅调试构建存在的测试钩子（`install_test_remote_control_timeout` 把 FTP／SFTP 控制时限缩短为 3 秒，`install_test_ftps_root` 信任 `tests/fixtures/tls/` 下的一次性测试 CA，发布构建始终使用平台证书校验），不安装内网旁路，每个请求都带只授权 127.0.0.1 的任务策略。回归测试使用进程内隐式 FTPS 服务器（控制与数据连接都是真实 TLS 握手）：`sec17_implicit_ftps_refuses_a_pasv_address_outside_the_grant`（授权只含 127.0.0.1，PASV 返回 127.0.0.2，诊断显示被任务策略拒绝，服务器未收到数据连接；换回旧代码后客户端向 127.0.0.2 发起连接直至超时）与 `sec17_implicit_ftps_authorized_pasv_still_lists`（授权地址经 TLS 数据连接正常列目录）。2026-11-25 本机 macOS、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host --no-fail-fast` 66 个目标 991 通过、0 失败、3 忽略，`cargo clippy --locked --all-targets --features native-host -- -D warnings` 与 `cargo fmt --check` 通过。
+
+### SEC-18（P2，Fixed locally）：SFTP 目录候选 URL 内嵌明文密码（R29-S03）
+
+- **证据／影响**：`sftp_file_url` 为每个条目生成 `sftp://user:password@host/path`，经 IPC 返回；`NewDownloadDialog` 点击条目后放进可见地址输入框与 React 状态。`directory_probe.rs` 的凭据断言只在密码为空时执行，永远不会失败。与 `FUN-04` 不符。
+- **修复合同**：候选 URL 不含密码（可含用户名）；凭据继续经独立字段传递。
+- **验收**：密码认证的 SFTP 目录探测返回的候选不含密码，点击后创建任务仍能认证。
+- **2026-11-25 实现与本地验收**：`sftp_file_url` 不再写入密码，只保留用户名。新建下载对话框点击目录条目时，若凭据区未启用且目录 URL 内嵌密码，把用户名与密码移入凭据字段（`embeddedUrlCredentials`），地址栏只显示不含密码的候选；凭据字段在创建时优先于 URL 中的凭据。FTP 候选本就不含凭据，同样受益。原单元测试 `encodes_directory_entry_urls_with_credentials_for_selection` 断言的正是带密码的旧行为，已改写为 `sec18_directory_entry_urls_never_carry_the_password`。回归测试：`directory_probe.rs` 的 `sec18_sftp_password_candidates_never_carry_the_password`（密码认证的目录探测，候选为 `sftp://sftpuser@…`，再以独立凭据探测候选成功；换回旧代码后候选含密码）；前端 `NewDownloadDialog.test.tsx` 的 SEC-18 用例（目录 URL 含 `alice:s3cr%40t`，点击条目后地址栏为不含密码的候选，探测与创建都带 `alice`／`s3cr@t`；去掉迁移逻辑后失败）与 `create-draft.test.ts` 的 `embeddedUrlCredentials` 用例。2026-11-25 本机 macOS、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host --no-fail-fast` 66 个目标 991 通过、0 失败、3 忽略，`cargo clippy --locked --all-targets --features native-host -- -D warnings` 与 `cargo fmt --check` 通过。`pnpm typecheck`、`pnpm lint`、`pnpm check:i18n --stable-only` 通过，`pnpm test:frontend` 86 文件 534 通过。
+
+### SEC-19（P2，Fixed locally）：继承的全局代理不是 SOCKS5 时 FTP 静默直连（R29-S04）
+
+- **证据／影响**：任务代理为 `Inherit` 时直接返回全局配置，全局代理可为 http／https／socks5；FTP 遇到非 SOCKS5 时落入 `AsyncFtpStream::connect(addr)` 直连而不报错，SFTP 在同样情况下拒绝。界面显示已配置代理，真实 IP 暴露给 FTP 服务器。
+- **修复合同**：FTP 与 SFTP 共用代理协议守卫，不支持的代理以稳定错误码（如 `ftp_proxy_unsupported`）失败；`System` 模式的行为明确记录。
+- **验收**：全局 HTTP 代理下 FTP 任务失败并提示，不发起直连。
+- **2026-11-25 实现与本地验收**：新增 `proxy::ensure_socket_proxy_supported`，FTP 与 SFTP 建连前共用：代理模式为 Custom 且不是 SOCKS5（任务自定义或继承的全局 http／https 代理）时以稳定码失败，FTP 为新码 `ftp_proxy_unsupported`（`en`、`zh-CN`），SFTP 沿用 `sftp_proxy_unsupported`，均不再自动重试。`System` 模式只作用于经 reqwest 的 HTTP(S)，FTP 与 SFTP 直连：代码注释与设置页 `en`／`zh-CN` 网络说明已写明，并说明 http(s) 自定义代理下 FTP／SFTP 任务会报错而不是直连。回归测试 `ftp_engine.rs` 的 `sec19_inherited_http_proxy_fails_instead_of_connecting_directly`（继承全局 HTTP 代理，文件探测与目录探测都以 `ftp_proxy_unsupported` 失败，假服务器收到 0 个连接；换回旧代码后直连成功）。2026-11-25 本机 macOS、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host --no-fail-fast` 66 个目标 991 通过、0 失败、3 忽略，`cargo clippy --locked --all-targets --features native-host -- -D warnings` 与 `cargo fmt --check` 通过。`pnpm typecheck`、`pnpm lint`、`pnpm check:i18n --stable-only` 通过，`pnpm test:frontend` 86 文件 534 通过。
+
+### SEC-20（P2，Fixed locally）：BT 的 SOCKS5 不覆盖 DHT、UDP tracker 与本地服务发现（R29-S05）
+
+- **证据／影响**：`bt.rs` 只设置 `connect.proxy_url`，DHT 始终启用；librqbit 9.0.1 中 UDP tracker 与 LSD 直接绑定，DHT 不经代理。设置页文案（`en`／`zh-CN`）写 SOCKS5「也覆盖 BitTorrent」。
+- **修复合同**：配置 SOCKS5 时关闭 DHT、LSD 并跳过 `udp://` tracker，或文案明确只代理对等 TCP 与 HTTP tracker。
+- **验收**：代理开启时无直连的 UDP 流量；文案与行为一致。
+- **2026-11-25 实现与本地验收**：配置 SOCKS5 时会话关闭 DHT 与本地服务发现（`apply_bt_proxy_isolation`），`udp://` tracker 在 `bt_trackers` 中以 `proxy_udp_unsupported` 跳过；对等 TCP 与 HTTP tracker 仍经代理。设置页 `en`／`zh-CN` 文案改为说明 socks5 只覆盖 BT 的节点连接与 HTTP tracker，且开启时关闭 DHT、局域网发现与 UDP tracker。回归测试 `sec20_socks5_sessions_run_without_dht_or_local_discovery`（代理会话 `get_dht()` 为空、直连会话仍有 DHT）与 `sec20_udp_trackers_are_skipped_behind_a_socks5_proxy`。2026-11-25 本机 macOS、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host --no-fail-fast` 65 个目标 965 通过、0 失败、3 忽略，`cargo clippy --locked --all-targets --features native-host -- -D warnings` 与 `cargo fmt --check` 通过。`pnpm typecheck`、`pnpm lint`、`pnpm check:i18n --stable-only` 通过，`pnpm test:frontend` 86 文件 530 通过。代理下磁力链接只能靠 HTTP tracker 获取元数据。未抓包验证无 UDP 流量；librqbit 仍会绑定 UDP tracker 套接字，但没有 UDP tracker 时不发送数据。
+
+### SEC-21（P2，Fixed locally）：BT 的 HTTP tracker 请求不经过任务网络策略（R29-S06）
+
+- **证据／影响**：磁力链接的 `tr=` 与 `.torrent` 的 announce 列表原样交给 librqbit，由其自建的 reqwest 客户端请求，无 SSRF 守卫且默认跟随重定向。`magnet:?xt=…&tr=http://169.254.169.254/x` 会向元数据地址发 GET。与 `FUN-36`、`SEC-15` 不符。
+- **修复合同**：添加种子前按任务 `NetworkPolicy` 过滤 tracker（禁用内置 tracker 后提供审核过的列表），或让 announce 走策略感知的客户端。
+- **验收**：指向私有、链路本地与元数据地址的 tracker 不被请求；公网 tracker 正常工作。
+- **2026-11-25 实现与本地验收**：新增 `download/bt_trackers.rs`：添加种子前按任务 `NetworkPolicy` 检查每个 tracker（无代理时 `resolve` 解析并逐个检查地址，SOCKS5 代理下由代理解析，只做 `assert_literal`），只把通过的 tracker 交给 librqbit：磁力链接重写 `tr=`参数，`.torrent` 只重建顶层字典的 `announce`／`announce-list`，`info` 字典逐字节保留，info hash 不变。被拒绝的 tracker 以 `blocked` 状态与原因码记入 tracker 列表。缓存 blob 保存原始种子，做种时按当时的策略重新检查。回归测试：单元 `sec21_metadata_private_and_link_local_trackers_are_dropped`、`sec21_magnet_keeps_only_allowed_trackers`、`sec21_torrent_announce_list_is_rewritten_without_touching_info`、`malformed_or_deeply_nested_bencode_is_rejected`；引擎层 `sec21_tracker_on_a_refused_address_is_never_announced_to`（真实任务策略下回环 tracker 收到 0 次 announce；换回旧代码后收到 1 次）与 `sec21_allowed_tracker_is_still_announced_to`。2026-11-25 本机 macOS、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host --no-fail-fast` 65 个目标 965 通过、0 失败、3 忽略，`cargo clippy --locked --all-targets --features native-host -- -D warnings` 与 `cargo fmt --check` 通过。剩余边界：检查只在添加前做一次，librqbit 每次 announce 会重新解析主机名并跟随 HTTP 重定向，DNS rebinding 与公网 tracker 重定向到内网地址仍未覆盖；完全覆盖需要让 announce 走策略感知的客户端。
+
+### SEC-22（P3，Fixed locally）：Windows 上带盘符的种子路径可能逃出输出目录（R29-S07）
+
+- **证据／影响**：librqbit 不拒绝含 `:` 的路径分量；Windows 上 `C:` 开头的分量可能被解释为盘符相对路径。待实测，尚未在 Windows 上运行验证。
+- **修复合同**：添加种子前校验并拒绝含盘符、`:`、绝对路径或 `..` 的文件路径。
+- **验收**：Windows 上构造含盘符路径的种子被拒绝，不写出输出目录。
+- **2026-11-25 实现与本地验收**：`bt_storage::output_paths` 在存储初始化、打开任何文件前检查每个种子文件路径：任一分量不是普通名称或含 `:`（盘符、NTFS 备用数据流）即以稳定码 `bt_unsafe_path`（不可重试）拒绝整个种子；首次运行与续传、做种都检查。librqbit 本身已拒绝 `..` 与分量内的分隔符。回归测试 `sec22_drive_letter_components_are_rejected_before_any_file_is_created`（`C:` 分量与 `file.txt:stream`，两种占用模式下都拒绝且不创建任何文件）。2026-11-25 本机 macOS、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host --no-fail-fast` 65 个目标 965 通过、0 失败、3 忽略，`cargo clippy --locked --all-targets --features native-host -- -D warnings` 与 `cargo fmt --check` 通过。测试在 macOS 上运行；Windows 上的盘符行为仍需在 Windows CI 或本机验证。
+
+### SEC-23（P2，Fixed locally）：被拒绝的浏览器交接仍把内嵌凭据写入数据库（R29-S08）
+
+- **证据／影响**：`validate_handoff` 拒绝带凭据的 URL 后，失败分支以 `input.url.trim()` 写入 `browser_messages`；`sanitize_url_for_storage` 只去掉查询串和片段，不去掉 userinfo，无法解析的输入原样保存。记录出现在界面的最近消息中，并随整库备份带走。与 `SEC-06` 不符。
+- **修复合同**：入库前去掉用户名与密码；无法解析的输入存固定占位文本；复用 `logging::sanitize_url`。
+- **验收**：带 `user:pass@` 的被拒交接入库后不含凭据。
+- **2026-11-25 实现与本地验收**：`browser_messages` 入库前的 URL 清理改用 `logging::sanitize_url`，只保留协议、主机、端口与路径，去掉用户名、密码、查询串与片段；不是 http(s) URL 的输入（包括无法解析的输入）存固定占位文本 `(URL not recorded)`，因为交接只接受 http(s)，而 `alice:s3cr3t@host` 这类输入会被解析成以 `alice` 为协议的 URL。所有交接记录（接收与拒绝）都经同一个 `insert_browser_message`。回归测试：`browser_center.rs` 的 `sec23_recorded_handoff_urls_never_keep_credentials`（带 `user:pass@`、只带用户名、缺协议与无法解析的被拒交接，入库后都不含凭据；换回旧实现后失败，存入 `https://alice:s3cr%40t@example.com:8443/a.bin`）。2026-11-25 本机 macOS、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host --no-fail-fast` 67 个目标 1001 通过、0 失败、3 忽略，`cargo clippy --locked --all-targets --features native-host -- -D warnings` 与 `cargo fmt --check` 通过。
+
+### SEC-24（P2，Fixed locally）：桥接引导文件残留与令牌文件权限窗口（R29-S09，部分成立）
+
+- **证据／影响**：退出时不删除引导文件，原生宿主的 `read_bootstrap_with_retry` 会读到上次运行的端口与令牌；扩展在 socket 打开后即发送 `createDownload`，不验证服务端身份，并在会话存储缓存 `wsUrl`。Linux 上令牌文件先以默认权限写入再改为 0400，交接目录用默认权限创建在共享 `/tmp` 下。复核结论：端口回退本身不会把流量导向占用者（新的引导文件记录真实端口），风险只经残留引导文件或缓存的 `wsUrl`；跨用户问题限于 Linux `/tmp`（macOS `$TMPDIR` 按用户隔离，Windows 有 DACL）。与 `SEC-04` 的 Unix 部分不符。
+- **修复合同**：退出时删除引导文件；原生宿主校验引导文件晚于应用启动；令牌与交接文件以 `create_new` 和 0600／0700 创建在按用户隔离的目录；扩展发送前要求服务端应答一次性随机数。
+- **验收**：应用退出后不存在可读的旧引导文件；他人进程占用端口时扩展不向其发送交接内容；Linux 上文件创建即为私有权限。
+- **2026-11-25 实现与本地验收**：四处修改。（1）服务端身份证明：bootstrap 文件新增 `serverKey`（两个 UUIDv4，244 位随机）与进程号；扩展连接时在 URL 中附一次性随机数，应用的第一条消息是 `hello {proof = hex(HMAC-SHA256(serverKey, "vibe-bridge-server-proof:v1:" + nonce))}`，扩展用 WebCrypto 校验（`bridge-auth.js`，常数时间比较），通过前不发送任何请求、不把该 socket 当作已连接；证明错误、首条消息不是 hello、5 秒内无应答都会关闭连接，交接改走原生消息。`serverKey` 不经过 WebSocket，占用旧端口的进程即使收到 URL 中的 token 也无法应答。服务端在升级时要求合法随机数，旧版扩展因此无法连接 bridge，改走原生消息。（2）引导文件生命周期：应用退出（`RunEvent::Exit` 与 bridge 停止）时删除本实例的引导文件（按 token 匹配）；原生宿主只接受进程仍在运行的引导文件，崩溃残留的文件返回 `unavailable`。（3）私有目录与文件：引导文件与交接文件移到 `临时目录/vibe-downloader-<uid>/`（Windows 为 `vibe-downloader`），目录以 0700 创建并校验属主与权限，他人预先创建的目录或符号链接被拒绝；文件以 `create_new` 与 0600 创建后再改名就位，不再有默认权限窗口；应用读取交接文件前同样校验目录。（4）扩展会话存储中缺少 `serverKey` 的旧 bridge 缓存被丢弃。回归测试：单元 `sec24_server_proof_matches_the_shared_vector`（与 Node 测试共用同一向量）、`sec24_upgrade_requires_origin_token_and_nonce`、`sec24_bootstrap_file_is_private_live_and_removed_on_exit`（0700／0600、已退出进程的文件被拒、只删除本实例文件）、`sec24_private_dir_is_tightened_or_refused`；`scripts/extension-bridge-auth.test.mjs` 在 vm 中加载真实 `background.js` 与其 `importScripts`，用假 WebSocket 扮演服务端：密钥错误、应答其他随机数、首条消息不是 hello、静默四种服务端都收不到任何消息且 socket 被关闭，下载改走原生消息；能证明密钥的服务端经 bridge 收到 `createDownload`。换回旧 `background.js` 后前四种全部失败，假服务端收到 `getSettings` 与含 URL 的 `createDownload`。集成测试 `tests/native_host.rs` 运行真实原生宿主二进制（独立的临时与 home 目录）：`ux52_bootstrap_reports_a_running_app_and_never_launches_one` 同时覆盖残留文件被拒。2026-11-25 本机 macOS、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host --no-fail-fast` 67 个目标 1001 通过、0 失败、3 忽略，`cargo clippy --locked --all-targets --features native-host -- -D warnings` 与 `cargo fmt --check` 通过。`pnpm test:release-tools` 95＋19 项通过（含新增的 `scripts/extension-bridge-auth.test.mjs`），`pnpm verify:extensions`、`pnpm lint`、`pnpm check:docs` 通过。剩余边界：Windows 未校验引导文件中的进程是否仍在运行（依赖退出时删除与服务端证明），Windows 代码未在本机编译；Linux 未实际运行（目录校验逻辑与 macOS 相同，均为 Unix 路径）；未在真实浏览器中加载扩展验证。
+
+### SEC-25（P2，Open）：下载的文件不带系统隔离标记（R29-S10）
+
+- **证据／影响**：`src-tauri` 中没有 `com.apple.quarantine`、`Zone.Identifier` 或 `LSFileQuarantineEnabled`，`Info.plist` 也未声明；由本应用下载的 `.dmg`、`.pkg`、`.exe` 不触发浏览器下载本会触发的 Gatekeeper 或 SmartScreen 检查。需要产品决策。
+- **修复合同**：（待产品确认）macOS 启用 `LSFileQuarantineEnabled` 或发布后写入隔离属性，Windows 写入 `Zone.Identifier`；若不做，登记为 Boundary 并在文档中说明。
+- **验收**：下载的可执行文件在两个平台上触发系统的来源检查，或 Boundary 说明已入文档。
+
+### SEC-26（P3，Fixed locally）：捕获构建中转发的 Cookie 以明文写入交接文件（R29-S11）
+
+- **证据／影响**：WebSocket 未连接时，转发的 Cookie 经原生宿主以明文写入临时目录的交接文件。仅影响开发捕获构建，候选与发布包不含该功能。
+- **修复合同**：交接文件不包含敏感头，或加密并在消费后立即删除。
+- **验收**：捕获构建在 WebSocket 断开时的交接文件中不出现 Cookie 明文。
+- **2026-11-25 实现与本地验收**：两道防线。扩展改走原生消息时把 `forwardedHeaders` 置空；原生宿主写交接文件前移除 `forwardedHeaders`，只记录「已丢弃」而不记录值。经原生消息到达的交接因此不带 Cookie，在捕获构建中需要 Cookie 的下载可能因鉴权失败。交接文件同时按 `SEC-24` 以 0600 创建在每用户私有目录。回归测试：`tests/native_host.rs` 的 `sec26_handoff_file_is_private_and_carries_no_forwarded_headers`（运行真实原生宿主，交接带 `Cookie: session=…`，文件中不含该值、`forwardedHeaders` 为空、文件 0600、目录 0700，应用桩收到 `--browser-handoff-file`）；`extension-bridge-auth.test.mjs` 断言回退的原生消息 `forwardedHeaders` 为空。换回旧宿主后交接文件写在共享临时目录并含原始头。2026-11-25 本机 macOS、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host --no-fail-fast` 67 个目标 1001 通过、0 失败、3 忽略，`cargo clippy --locked --all-targets --features native-host -- -D warnings` 与 `cargo fmt --check` 通过。`pnpm test:release-tools` 95＋19 项通过（含新增的 `scripts/extension-bridge-auth.test.mjs`），`pnpm verify:extensions`、`pnpm lint`、`pnpm check:docs` 通过。
+
+### SEC-27（P3，Fixed locally）：捕获构建中的转发授权由发送方声明（R29-S12）
+
+- **证据／影响**：Cookie／头转发是否被授权由扩展在消息中声明，应用侧显示「已禁用」时仍可能接受 Cookie。仅影响开发捕获构建。
+- **修复合同**：应用侧以自身设置为准决定是否接受转发头。
+- **验收**：应用关闭转发时，声明已授权的消息中的 Cookie 被丢弃。
+- **2026-11-25 实现与本地验收**：新增 `accepted_handoff_headers` 与 `app_allows_header_forwarding`：是否接受转发头只看应用设置，规则与扩展 `capture-policy.js` 相同（第一条匹配主机且设置了 `forwardHeaders` 的站点规则优先，否则全局模式须为 `Enabled`，`Ask` 不转发），不再读取发送方的 `headerConsentState`。新任务还要求实验捕获开启；`FUN-03` 的同 URL 重发刷新头仍不要求实验捕获开启，但同样受应用转发设置约束。回归测试：`browser_handoff.rs` 的 `sec27_app_settings_decide_whether_forwarded_headers_are_accepted`（声明 `allowed` 并带 Cookie 的交接，在全局关闭、`Ask`、站点规则禁止时都不被接受；全局开启、站点规则允许时接受；实验捕获关闭时只用于刷新；换回旧逻辑后全局关闭时仍接受 Cookie）。2026-11-25 本机 macOS、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host --no-fail-fast` 67 个目标 1001 通过、0 失败、3 忽略，`cargo clippy --locked --all-targets --features native-host -- -D warnings` 与 `cargo fmt --check` 通过。
+
+### SEC-28（P3，Fixed locally）：内网交接授权分支先于交接校验（R29-S13）
+
+- **证据／影响**：`commands/browser.rs` 的 `authorization_required` 分支在 `validate_handoff` 之前执行，且 `is_private_or_reserved_url` 把无主机的 URL 视为私有。开启 `allowIntranetHandoff` 后，`magnet:`、`file://` 与带凭据的 URL 经 WebSocket 路径到达新建对话框（创建仍需用户点击）；原生消息路径不受影响。
+- **修复合同**：版本、动作、http／https 与凭据检查先于内网授权分支执行。
+- **验收**：开启内网交接时，非 HTTP 与带凭据的交接被拒绝且不打开对话框。
+- **2026-11-25 实现与本地验收**：新增 `classify_browser_handoff`：先执行版本、动作、URL 解析、http／https、引擎路由与内嵌凭据检查（`validate_handoff_shape`），通过后才进入内网授权分支，最后执行 SSRF 与 DNS 检查。授权提示事件携带规范化后的 URL，不再是原始输入。原生消息路径本就先校验，不受影响。回归测试：`browser_handoff.rs` 的 `sec28_intranet_handoff_runs_every_handoff_check_first`（开启内网交接时，`magnet:`、`file://`、`ftp://`、带凭据、无法解析、错误版本与错误动作的交接都被拒绝；规范的内网 http URL 仍要求授权，关闭时被拒，公网 URL 被接受；换回旧顺序后 `magnet:` 得到授权要求）。2026-11-25 本机 macOS、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host --no-fail-fast` 67 个目标 1001 通过、0 失败、3 忽略，`cargo clippy --locked --all-targets --features native-host -- -D warnings` 与 `cargo fmt --check` 通过。
+
+### SEC-29（P3，Fixed locally）：调试构建经 suppaftp trace 日志记录 FTP 密码
+
+- **证据／影响**：suppaftp 发送 `PASS {p}` 并以 `trace!("CC OUT: …")` 记录；调试构建的 `tauri_plugin_log` 级别为 `Trace`，写入日志文件、Webview 与 stdout，没有按模块过滤。发布构建为 Info，不输出。
+- **修复合同**：所有构建配置把 `suppaftp` 的日志级别限制在 Info 及以上。
+- **验收**：调试构建下 FTP 登录后日志不含密码。
+- **2026-11-25 实现与本地验收**：`logging::LOG_LEVEL_CAPS` 把 `suppaftp` 限制在 Info，`with_log_level_caps` 在所有构建中应用于日志插件（调试构建的其余模块仍为 Trace）。回归测试：`tests/ftp_sftp_hardening.rs` 的 `sec29_ftp_password_is_capped_out_of_the_application_log`（进程内捕获 logger 证明 suppaftp 以 Trace 输出 `CC OUT: PASS <password>`，按 `passes_log_level_caps` 过滤后没有记录含密码；清空限制后失败）与单元 `sec29_suppaftp_is_capped_at_info`。2026-11-25 本机 macOS、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host --no-fail-fast` 66 个目标 991 通过、0 失败、3 忽略，`cargo clippy --locked --all-targets --features native-host -- -D warnings` 与 `cargo fmt --check` 通过。剩余边界：测试按日志插件的模块前缀规则复现过滤，未在运行中的应用里检查日志文件。
+
+### PERF-22（P2，Fixed locally）：清单可控的内存分配可使进程中止（R29-P01）
+
+- **证据／影响**：HLS 没有分片数上限，列表正文上限 64 MiB，每个分片深拷贝当前密钥与 init map，计划构建和持久化再复制；约 30 MiB 的密钥 URI 加约 200 万行分片可使分配失败直接中止进程，`catch_unwind` 无法捕获，探测即可触发。DASH 的 10 万分片上限不考虑模板长度，1 MiB 模板约需 100 GiB。与 `ARC-22` 的登记范围相比，HLS 一侧未登记。
+- **修复合同**：HLS 限制分片数与 URI 长度，密钥与 init map 共享；DASH 同时限制模板／URL 长度或计划总字节数。
+- **验收**：超限清单以稳定错误码拒绝，内存占用有界。
+- **2026-11-25 实现与本地验收**：HLS 单个媒体列表最多 10 万个分片，分片、密钥、init map 的 URI 各不超过 8 KiB，每分片地址字节（分片 URI 加其携带的密钥与 init map URI）合计不超过 32 MiB；密钥与 init map 改为 `Arc` 共享，不再逐分片深拷贝。超限返回新稳定码 `hls_playlist_too_large`。DASH 的模板属性与 BaseURL 在解析时限 8 KiB（继承后会复制到每个 Representation），计划构建时每个 URL 限 8 KiB，单个 Representation 的地址总量限 64 MiB，逐个 URL 累计检查，超限返回 `dash_mpd_too_large`。回归测试 `perf22_segment_count_and_uri_lengths_are_capped`、`perf22_key_is_shared_and_counted_per_segment`、`perf22_long_templates_and_url_volume_are_rejected`（含 10 万分片的正常模板仍可规划）。2026-11-25 本机 macOS、ffmpeg 9.0.2、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host` 65 个目标 940 通过、0 失败、3 忽略，`cargo clippy --locked --all-targets --features native-host -- -D warnings` 与 `cargo fmt --check` 通过。没有测量进程峰值内存。
+
+### UX-52（P3，Fixed locally）：每次引导都会启动并聚焦应用（R29-U01）
+
+- **证据／影响**：浏览器扩展每次引导都会启动并聚焦应用；浏览器开着时退出应用，约 2 秒后会被重新拉起。
+- **修复合同**：引导只在有待处理交接时启动应用，且不抢占焦点；用户主动退出后不自动拉起。
+- **验收**：浏览器开着时退出应用不会被重新拉起；有交接时才启动。
+- **2026-11-25 实现与本地验收**：原生宿主处理 `bootstrap` 时不再启动应用，只读取正在运行的应用写入的引导文件，应用未运行时返回 `unavailable`（`Vibe Downloader is not running.`）。应用只在交接下载时由宿主以 `--browser-handoff-file` 启动。扩展在启动时与连接断开后的引导失败不再产生未捕获错误；只有经过验证的连接断开后才重连一次，因此用户退出应用后不会被拉起；经原生消息交接并启动应用后，扩展每 2 秒尝试连接 bridge，最多 5 次。回归测试：`tests/native_host.rs` 的 `ux52_bootstrap_reports_a_running_app_and_never_launches_one`（无应用、残留文件、运行中应用三种情况，`VIBE_DOWNLOADER_APP_EXE` 指向记录启动的桩程序，三次引导都没有启动；换回旧宿主后引导启动了应用并返回 `failed`）。2026-11-25 本机 macOS、dirty 工作区；`cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host --no-fail-fast` 67 个目标 1001 通过、0 失败、3 忽略，`cargo clippy --locked --all-targets --features native-host -- -D warnings` 与 `cargo fmt --check` 通过。剩余边界：交接启动已运行的应用时，single-instance 回调仍会聚焦主窗口（与本条无关的既有行为）；未在真实浏览器中加载扩展验证。
+
+### ENG-13（P1，Open）：分支和未提交改动只存在于本机（R29-E01）
+
+- **证据／影响**：`feat/macos-adaptation` 没有上游；`fceb0c7` 与约 56 个文件的未提交改动只在本机，`origin/main` 停在 `74faabe`。CI 只在推送主分支或开 PR 时运行，这些代码没有经过 CI；未提交改动主题混杂。
+- **修复合同**：按主题拆分提交并推送，开 PR 让 CI 运行。
+- **验收**：分支有上游，PR 的 CI 结果可查。
+
+### ENG-14（P3，Open）：发布工作流的密钥作用域过宽（R29-E02）
+
+- **证据／影响**：`release.yml` 与 `release-candidate.yml` 把 `TAURI_SIGNING_PRIVATE_KEY` 放在整个 job 的环境里，`pnpm install` 与所有第三方 Action 都能读到；Action 按标签引用。`ci.yml`、`tauri-build.yml`、`security.yml` 没有 `permissions` 块。`ci.yml` 用 `actions/upload-artifact@v4`，发布工作流用 `@v7`；Ubuntu 上 Rust 测试跑两遍。
+- **修复合同**：签名密钥只注入需要它的步骤；三个工作流声明 `permissions: contents: read`；发布相关 Action 固定到提交哈希；统一 Action 版本。
+- **验收**：工作流审查显示密钥作用域仅限签名步骤，CI 通过。
+
+### ENG-15（P2，Open）：测试夹具与真实输入的形态不同（R29-E03）
+
+- **证据／影响**：本批多项缺陷未被现有测试发现，原因集中在夹具：DASH 真实 ffmpeg 测试把自包含 MP4 当作分片（`FUN-42`）；LIST 回退只断言「包含」（`FUN-52`）；SFTP 凭据断言只在密码为空时执行（`SEC-18`）；`metalink_engine.rs` 绕过 `create_task`（`FUN-44`）；`late_checkpoint_guard.rs` 与 `lifecycle_drain.rs` 的假 worker 跳过收敛（`ARC-68`）；BT 进度测试的文件名预先排序（`FUN-54`）；XML 夹具不含 `&amp;`（`FUN-43`）；HLS 外部轨道测试单轨单会话（`FUN-48`、`FUN-49`）。
+- **修复合同**：每个修复配一个输入形态真实的回归测试；DASH／HLS 夹具由 ffmpeg 实际切片生成；命令层行为经过真实监督任务与创建流程。
+- **验收**：上述条目的回归测试在修复前失败、修复后通过。
+- **2026-11-25 进展**：阶段 G2 的回归测试使用 ffmpeg 实际切片的夹具（DASH init＋m4s、HLS TS 分片、独立 AAC 轨道），`FUN-42`、`FUN-45`、`FUN-48`、`FUN-49` 的测试已确认在撤回修复后失败。`tests/common` 的 `TestPaths` 目录名加入进程号与计数器：macOS 时钟只到微秒，并行夹具曾共用目录，一方 Drop 删除另一方的文件，导致 `media_b6` 偶发失败。阶段 G3：`FUN-44` 的测试改经 `create_task_headless` 创建并下载；Metalink 与 WebDAV 夹具加入 `&amp;`、字符引用与 CDATA；`FUN-43`、`FUN-44`、`FUN-51`、`FUN-55` 的测试已确认在换回旧实现后失败。阶段 G4：BT 测试经真实 librqbit 会话与引擎下载流程运行（种子顺序非字典序、保存目录预置同名文件、回环 tracker 计数），`ARC-77`、`SEC-21`、`FUN-54` 与做种目录修复的测试已确认在换回旧实现后失败。阶段 G6：备份测试用应用自身迁移生成的数据库再植入触发器、视图等对象，覆盖旧 schema 版本的备份与启动时的替换流程，`SEC-16`、`ARC-79` 的测试已确认在换回旧实现后失败。阶段 G5：FTP／FTPS 夹具使用真实 TLS 握手（隐式 FTPS 的控制与数据连接）、登录后或 RETR 前静默的服务器与认证阶段静默的 SFTP 服务器；SFTP 目录候选的凭据断言改为密码认证（原断言只在密码为空时执行），LIST 回退断言精确名称与候选实际请求的路径；`SEC-17`、`SEC-18`、`SEC-19`、`ARC-76`、`FUN-52`、`FUN-53`、`SEC-29` 的测试已确认在换回旧实现后失败。阶段 G7：原生宿主经真实二进制与独立临时、home 目录测试，扩展后台脚本在 vm 中以假 WebSocket 测试，扩展导出检查真实 zip 内容；`SEC-23`、`SEC-24`、`SEC-26`、`SEC-27`、`SEC-28`、`FUN-56`、`UX-52` 的测试已确认在换回旧实现后失败。本条约束的是今后的修复方式，保持 Open。
+
+### ENG-16（P2，Open）：主审计的状态与代码不符（R29-E04）
+
+- **证据／影响**：`ARC-02`、`ARC-13`、`ARC-26`、`ARC-57`、`ARC-58`、`ARC-62`、`ARC-63`、`FUN-04`、`FUN-07`、`FUN-09`、`FUN-10`、`FUN-12`、`FUN-24`、`SEC-04`、`SEC-06`、`SEC-12`、`SEC-15`、`FUN-36` 的状态为 Closed 或 Fixed locally，但 2026-11-24 审阅发现与其验收条件不符；`ARC-22` 与 `SEC-05` 的登记范围存在缺口（后者：FTP、SFTP、WebDAV 的目标结构把密码克隆进普通 `String`，未单独编号）。
+- **修复合同**：不符之处登记为新 ID 并在原条目下追加复核说明（本节已完成）；Closed 的验收证据至少包含一个经过真实输入形态的测试。
+- **验收**：原条目均有指向新 ID 的复核说明；新 ID 关闭时附真实形态测试。
 
 ## 十一、统一修复顺序
 
@@ -2028,6 +2380,26 @@ Rust 测试挂起的根因值得单独记录，因为它是一个由测试暴露
 **F6 — 其余 P2/P3**
 
 20. `UX-19`～`UX-21`（toast 一族一起修）、`UX-22`～`UX-25`、`FUN-24`～`FUN-27`、`ARC-44`～`ARC-46`、`ARC-48`、`ENG-03`、`ENG-05`、`ENG-08`、`PERF-13`。
+
+### 阶段 G：2026-11-24 审查批次
+
+原则：先修产出坏文件、覆盖用户文件或错误触发关机的缺陷，再收紧安全边界，最后补协议完整性与流程。按文件归属分组，同组顺序修改，不同组可并行。
+
+**G1 — 调度与生命周期**：`ARC-68` → `ARC-69` + `ARC-75` → `ARC-70` + `ARC-71` → `ARC-72`、`ARC-73`、`ARC-74`；同在 `commands/tasks.rs` 的 `ARC-78` 一并处理。
+
+**G2 — 媒体**：`FUN-42` + `FUN-47` → `FUN-45` → `FUN-43` 的 DASH 部分 → `FUN-46`、`FUN-48`、`FUN-49`、`FUN-50`、`PERF-22`。
+
+**G3 — XML 与 Metalink**：`FUN-43` 的 Metalink／WebDAV 部分 + `FUN-51` → `FUN-44` → `FUN-55`。
+
+**G4 — BT**：`ARC-77` → `SEC-21` → `SEC-20` → `FUN-54`、`SEC-22`。
+
+**G5 — FTP／SFTP**：`SEC-17`、`SEC-18`、`SEC-19`、`ARC-76`、`FUN-52`、`FUN-53`、`SEC-29`。
+
+**G6 — 备份恢复**：`SEC-16` → `ARC-79`。
+
+**G7 — 浏览器集成**：`SEC-23`、`SEC-28`、`FUN-56`、`SEC-24`、`UX-52`、`SEC-26`、`SEC-27`。
+
+**G8 — 流程与产品决策**：`ENG-13`、`ENG-14`、`ENG-15`、`ENG-16`；`SEC-25` 与 `ARC-73` 先由产品确认。
 
 ## 十二、已验证的非问题与负结果
 

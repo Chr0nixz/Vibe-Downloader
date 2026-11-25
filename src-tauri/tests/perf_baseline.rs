@@ -243,7 +243,8 @@ fn base_query(nav: &str, search: &str, sort_key: &str) -> TaskListQuery {
         nav: nav.to_string(),
         search: search.to_string(),
         sort_key: sort_key.to_string(),
-        sort_direction: "desc".to_string(),
+        // The default list sort reads "needs you first" ascending.
+        sort_direction: if sort_key == "status" { "asc" } else { "desc" }.to_string(),
         file_type: "all".to_string(),
         source: "all".to_string(),
         failure: "all".to_string(),
@@ -316,6 +317,19 @@ async fn explain_list_all_plan(pool: &sqlx::SqlitePool) -> Vec<String> {
     .fetch_all(pool)
     .await
     .expect("explain list all");
+    plan_details(&rows)
+}
+
+async fn explain_status_group_plan(pool: &sqlx::SqlitePool) -> Vec<String> {
+    let sql = format!(
+        "EXPLAIN QUERY PLAN SELECT id FROM tasks ORDER BY {} ASC, {} DESC, id ASC LIMIT 101",
+        db::STATUS_GROUP_SQL,
+        db::STATUS_GROUP_TIME_SQL
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .fetch_all(pool)
+        .await
+        .expect("explain status groups");
     plan_details(&rows)
 }
 
@@ -411,10 +425,23 @@ async fn run_baseline(scale: u32, label: &str) -> BaselineReport {
     let search_term = "scale-file-1";
     let search_plan = explain_search_plan(&pool, search_term).await;
     let list_plan = explain_list_all_plan(&pool).await;
+    let status_group_plan = explain_status_group_plan(&pool).await;
     let filter_plan = explain_status_plan(&pool, "completed").await;
     let failed_plan = explain_failed_size_plan(&pool).await;
 
     let mut cases = Vec::new();
+    cases.push(
+        measure_case(
+            &pool,
+            "list_all_status_groups",
+            "all",
+            "",
+            "status",
+            reps,
+            status_group_plan,
+        )
+        .await,
+    );
     cases.push(
         measure_case(
             &pool,
@@ -482,7 +509,7 @@ fn assert_report_schema(report: &BaselineReport) {
     assert_eq!(report.schema_version, 2);
     assert!(report.repetitions >= 1);
     assert_eq!(report.page_size, PAGE_SIZE);
-    assert_eq!(report.cases.len(), 4);
+    assert_eq!(report.cases.len(), 5);
     for case in &report.cases {
         assert!(!case.name.is_empty());
         assert_eq!(case.latency.samples_ms.len(), report.repetitions);

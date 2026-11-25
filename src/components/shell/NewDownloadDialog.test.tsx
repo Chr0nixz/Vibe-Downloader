@@ -173,6 +173,41 @@ describe("NewDownloadDialog probe flow", () => {
     expect(mocks.createTask).toHaveBeenCalledWith(expect.objectContaining({ sourceKind: "clipboard" }));
   });
 
+  it("SEC-18: picking a directory entry moves URL credentials into the credential fields", async () => {
+    const directoryUrl = "sftp://alice:s3cr%40t@files.example/pub/";
+    const candidate = "sftp://alice@files.example/pub/a.bin";
+    mocks.probeSftpDirectory.mockResolvedValue({
+      inputUrl: directoryUrl,
+      directoryUrl: "sftp://files.example/pub/",
+      currentDirectory: "/pub",
+      entries: [{ name: "a.bin", raw: "file a.bin", probableFileUrl: candidate }],
+      diagnostics: [],
+    });
+    mocks.probeTask.mockImplementation(async ({ url }) => ({ ...makeProbe(url, "a.bin"), protocol: "sftp" }));
+    mocks.createTask.mockResolvedValue({ id: "sftp-task" } as Task);
+    renderDialog();
+
+    fireEvent.change(screen.getByLabelText("newDownload.url"), { target: { value: directoryUrl } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "newDownload.probeDirectory" }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /a\.bin/ }));
+    });
+
+    expect(screen.getByLabelText("newDownload.url")).toHaveValue(candidate);
+    await act(async () => vi.advanceTimersByTime(650));
+    expect(mocks.probeTask).toHaveBeenLastCalledWith(
+      expect.objectContaining({ url: candidate, username: "alice", password: "s3cr@t" }),
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "newDownload.start" }));
+    });
+    expect(mocks.createTask).toHaveBeenCalledWith(
+      expect.objectContaining({ url: candidate, username: "alice", password: "s3cr@t" }),
+    );
+  });
+
   it("probes after the debounce and submits the matching snapshot", async () => {
     const url = "https://example.com/release.zip";
     const probe = makeProbe(url, "release.zip");
@@ -814,7 +849,7 @@ describe("NewDownloadDialog probe flow", () => {
     expect(mocks.importUrls).toHaveBeenLastCalledWith(
       expect.objectContaining({ create: true, allowDuplicate: true, input: duplicateUrl }),
     );
-    expect(onCreated).toHaveBeenCalledWith(expect.objectContaining(createdTask));
+    expect(onCreated).toHaveBeenCalledWith(expect.objectContaining(createdTask), { batch: true });
     expect(screen.queryByRole("button", { name: "newDownload.createDuplicate" })).not.toBeInTheDocument();
     expect(screen.getByLabelText("newDownload.batchUrls")).toHaveValue("");
   });

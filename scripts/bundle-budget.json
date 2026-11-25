@@ -23,7 +23,6 @@
       "^NewDownloadDialog-.*\\.js$",
       "^Palette-.*\\.js$",
       "^QueueCenter-.*\\.js$",
-      "^AttentionCenter-.*\\.js$",
       "^tauri-browser-.*\\.js$",
       "^zh-TW-.*\\.js$",
       "^ja-.*\\.js$",

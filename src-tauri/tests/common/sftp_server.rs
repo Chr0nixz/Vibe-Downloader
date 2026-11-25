@@ -62,6 +62,9 @@ pub struct SftpServerConfig {
     pub read_chunk_delay: Option<Duration>,
     /// When `true`, every `open` returns permission_denied.
     pub deny_open: bool,
+    /// ARC-76: when `true`, password and public-key authentication never
+    /// answer, simulating a server that goes silent after the handshake.
+    pub stall_auth: bool,
 }
 
 /// ARC-42 hook state: per-path content/mtime overrides consulted before the
@@ -130,6 +133,7 @@ pub async fn start_sftp_server(config: SftpServerConfig) -> TestSftpServer {
         },
         reject_auth: config.reject_auth,
         required_credentials: config.required_credentials,
+        stall_auth: config.stall_auth,
     };
     tokio::spawn(async move {
         let _ = server.run_on_socket(server_config, &listener).await;
@@ -154,6 +158,7 @@ pub async fn start_sftp_server_with_files(files: HashMap<String, Vec<u8>>) -> Te
         stall_on_read: false,
         read_chunk_delay: None,
         deny_open: false,
+        stall_auth: false,
     })
     .await
 }
@@ -486,6 +491,7 @@ struct TestSshServer {
     fs: InMemFs,
     reject_auth: bool,
     required_credentials: Option<(String, String)>,
+    stall_auth: bool,
 }
 
 impl russh::server::Server for TestSshServer {
@@ -495,6 +501,7 @@ impl russh::server::Server for TestSshServer {
             fs: self.fs.clone(),
             reject_auth: self.reject_auth,
             required_credentials: self.required_credentials.clone(),
+            stall_auth: self.stall_auth,
             channels: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -504,6 +511,7 @@ struct SshSession {
     fs: InMemFs,
     reject_auth: bool,
     required_credentials: Option<(String, String)>,
+    stall_auth: bool,
     channels: Arc<Mutex<HashMap<ChannelId, Channel<Msg>>>>,
 }
 
@@ -511,6 +519,9 @@ impl russh::server::Handler for SshSession {
     type Error = russh::Error;
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+        if self.stall_auth {
+            std::future::pending::<()>().await;
+        }
         if self.reject_auth
             || self.required_credentials.as_ref().is_some_and(
                 |(expected_user, expected_password)| {
@@ -532,6 +543,9 @@ impl russh::server::Handler for SshSession {
         user: &str,
         _public_key: &PublicKey,
     ) -> Result<Auth, Self::Error> {
+        if self.stall_auth {
+            std::future::pending::<()>().await;
+        }
         // FUN-04 tests authenticate with a generated client key; accept any
         // public key unless the server is configured to reject auth entirely.
         if self.reject_auth

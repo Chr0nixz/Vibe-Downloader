@@ -1,6 +1,7 @@
 import type { TFunction } from "i18next";
 import type { RecoveryAction } from "@/generated/bindings";
 import { parseAppError, recoveryActionsForError } from "@/lib/errors";
+import { formatBytes } from "@/lib/utils";
 import type { Task } from "@/types/task";
 
 type RecoveryTask = Pick<Task, "status" | "supportsResume"> &
@@ -60,6 +61,24 @@ export function pauseWouldDiscardProgress(task: Pick<Task, "status" | "supportsR
     task.downloadedBytes > 0 &&
     !task.supportsResume
   );
+}
+
+/**
+ * What removing these tasks costs, for the undo toast. Removal ends an unfinished
+ * task's ability to resume whether or not its temporary file is reclaimed right
+ * away, so the bytes are stated as progress rather than as disk space. A finished
+ * task's file is not touched by this removal, which is worth saying too.
+ */
+export function softDeleteConsequence(
+  tasks: readonly Pick<Task, "status" | "downloadedBytes">[],
+  t: TFunction,
+): string {
+  const progressBytes = tasks.reduce(
+    (sum, task) => (task.status === "completed" ? sum : sum + task.downloadedBytes),
+    0,
+  );
+  if (progressBytes > 0) return t("toast.undoKeepsProgress", { bytes: formatBytes(progressBytes) });
+  return tasks.every((task) => task.status === "completed") ? t("toast.downloadedFilesStay") : t("toast.undoHint");
 }
 
 /** Shared action gate used by rows, details, palette and bulk dispatch. */

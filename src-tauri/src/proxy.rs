@@ -229,6 +229,33 @@ pub async fn socks5_connect(
     Ok(stream.into_inner())
 }
 
+/// SEC-19: FTP and SFTP open raw TCP connections, so the only proxy they can
+/// use is a custom SOCKS5 one. A custom http:// or https:// proxy (set on the
+/// task, or inherited from the global settings) used to be ignored by FTP,
+/// which then connected directly while the UI showed a proxy. Both protocols
+/// now refuse it with a stable code instead.
+///
+/// `System` mode follows the OS proxy settings, which only reach HTTP(S)
+/// through reqwest; FTP and SFTP connect directly in that mode, as the
+/// network settings copy states.
+pub fn ensure_socket_proxy_supported(
+    config: &ResolvedProxyConfig,
+    error_code: &'static str,
+    protocol: &str,
+) -> Result<(), String> {
+    if config.mode == AppProxyMode::Custom && !config.is_custom_socks5() {
+        // Not retryable: every attempt would meet the same configuration.
+        return Err(crate::download::error::engine_error(
+            error_code,
+            format!(
+                "{protocol} tasks only support SOCKS5 custom proxies; the configured proxy is not SOCKS5."
+            ),
+            false,
+        ));
+    }
+    Ok(())
+}
+
 /// Convert a SOCKS5 connection error into the shared structured task error contract.
 ///
 /// The underlying error never includes the configured proxy URL or password, so

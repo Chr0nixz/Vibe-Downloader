@@ -322,6 +322,9 @@ async fn auxiliary_artifacts_cover_staging_dirs_and_metalink_parts() {
     let part1 = std::path::PathBuf::from(format!("{}.part-1", metalink_temp.display()));
     write_file(&part0, 512);
     write_file(&part1, 512);
+    // FUN-55: the serial writer record is removed with the task as well.
+    let writer = artifacts::metalink_writer_path(&metalink_temp);
+    write_file(&writer, 64);
     // TestPaths::new-owned directories are removed on Drop, so the value must
     // outlive every on-disk assertion below (an inline temporary would wipe
     // the tree before task_auxiliary_artifacts runs).
@@ -340,8 +343,8 @@ async fn auxiliary_artifacts_cover_staging_dirs_and_metalink_parts() {
     );
     let aux = artifacts::task_auxiliary_artifacts(&metalink_task, &[]).await;
     assert!(
-        aux.contains(&part0) && aux.contains(&part1),
-        "metalink parts are enumerated, got {aux:?}"
+        aux.contains(&part0) && aux.contains(&part1) && aux.contains(&writer),
+        "metalink parts and the writer record are enumerated, got {aux:?}"
     );
 
     // HLS task: the recorded temp IS the staging dir, still listed once.

@@ -8,6 +8,7 @@ import {
   failureKind,
   filterTasks,
   mergeTasksFromServer,
+  statusGroupPlaceChanged,
   type TaskQuerySnapshot,
   taskFileType,
 } from "./task-query";
@@ -153,6 +154,65 @@ describe("task query helpers", () => {
         resume: "single_connection",
       }).map((task) => task.id),
     ).toEqual(["task-http"]);
+  });
+
+  describe("status group order", () => {
+    const ids = (tasks: Task[], direction: "asc" | "desc" = "asc") =>
+      filterTasks(tasks, "all", "", "status", direction).map((task) => task.id);
+
+    it("puts what needs the user first and what is done last", () => {
+      const tasks = (
+        [
+          "completed",
+          "paused",
+          "queued",
+          "waiting_network",
+          "retrying",
+          "downloading",
+          "failed",
+          "needs_attention",
+        ] as const
+      ).map((status) => makeTask({ id: status, status }));
+
+      expect(ids(tasks).slice(0, 2).sort()).toEqual(["failed", "needs_attention"]);
+      expect(ids(tasks).slice(2, 5).sort()).toEqual(["downloading", "retrying", "waiting_network"]);
+      expect(ids(tasks).slice(5)).toEqual(["queued", "paused", "completed"]);
+    });
+
+    it("reads newest first inside a group, by finish time once a task is done", () => {
+      const tasks = [
+        makeTask({ id: "older", status: "downloading", createdAt: "2026-01-01T00:00:00+00:00" }),
+        makeTask({ id: "newer", status: "downloading", createdAt: "2026-02-01T00:00:00+00:00" }),
+        makeTask({
+          id: "finished-last",
+          status: "completed",
+          createdAt: "2025-01-01T00:00:00+00:00",
+          completedAt: "2026-03-01T00:00:00+00:00",
+        }),
+        makeTask({
+          id: "finished-first",
+          status: "completed",
+          createdAt: "2026-02-15T00:00:00+00:00",
+          completedAt: "2026-02-20T00:00:00+00:00",
+        }),
+      ];
+
+      expect(ids(tasks)).toEqual(["newer", "older", "finished-last", "finished-first"]);
+      // Descending flips the groups, not the order inside them.
+      expect(ids(tasks, "desc")).toEqual(["finished-last", "finished-first", "newer", "older"]);
+    });
+
+    it("does not move a row when only its update time changes", () => {
+      const first = makeTask({ id: "a", status: "downloading", updatedAt: "2026-01-01T00:00:00+00:00" });
+      const second = makeTask({ id: "b", status: "downloading", updatedAt: "2026-01-01T00:00:00+00:00" });
+      const bumped = { ...second, updatedAt: "2026-06-01T00:00:00+00:00" };
+
+      expect(ids([first, second])).toEqual(["a", "b"]);
+      expect(ids([first, bumped])).toEqual(["a", "b"]);
+      expect(statusGroupPlaceChanged(second, bumped)).toBe(false);
+      expect(statusGroupPlaceChanged(second, { ...second, status: "paused" })).toBe(true);
+      expect(statusGroupPlaceChanged(second, { ...second, status: "retrying" })).toBe(false);
+    });
   });
 
   it("keeps queued, attention, and failed workspaces distinct", () => {

@@ -64,10 +64,9 @@ pub(crate) async fn write_report_after_swap(
     db_path: &Path,
     scrub: Option<&RestoreScrubObservation>,
 ) -> Result<(), String> {
-    let url = format!("sqlite://{}?mode=ro", db_path.display());
     let report_pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
-        .connect(&url)
+        .connect_with(super::connection::sqlite_file_options(db_path).read_only(true))
         .await
         .map_err(|e| format!("Could not open the restored database for the report: {e}"))?;
     let built = build_report(&report_pool, db_path, scrub).await;

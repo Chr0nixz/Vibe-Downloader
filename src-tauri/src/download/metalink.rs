@@ -19,8 +19,8 @@ use tokio::{
 
 use super::{
     engine::EngineFuture, file_ops::finalize_download_file, http::HttpEngine, read_body_limited,
-    read_local_file_limited, url_classify::is_metalink_url, DownloadContext, DownloadEngine,
-    DownloadError, IdleReadOutcome, LimitedBodyError, ProbeOutput, ProbeRequest,
+    read_local_file_limited, url_classify::is_metalink_url, xml_text::XmlText, DownloadContext,
+    DownloadEngine, DownloadError, IdleReadOutcome, LimitedBodyError, ProbeOutput, ProbeRequest,
     CONTROL_PLANE_MAX_BYTES, READ_IDLE_TIMEOUT,
 };
 use crate::{
@@ -758,6 +758,9 @@ async fn download_metalink_file_parallel_with_policy(
 
     verify_metalink_file(pool, file, temp_path).await?;
     finalize_download_file(temp_path, final_path).await?;
+    // FUN-55: the temp file is gone. A stale record would only be clutter
+    // because a fresh start always replaces it before writing.
+    let _ = clear_temp_writer(temp_path).await;
     emit_metalink_progress(
         app,
         pool,
@@ -1314,6 +1317,9 @@ pub async fn assemble_metalink_part_files(
     temp_path: &Path,
     worker_count: usize,
 ) -> Result<(), String> {
+    // FUN-55: assembled bytes come from several mirrors; no single mirror may
+    // resume onto them through the serial path.
+    clear_temp_writer(temp_path).await?;
     let mut out = fs::File::create(temp_path)
         .await
         .map_err(|e| format!("Could not create assembled Metalink file: {e}"))?;
@@ -1427,16 +1433,23 @@ async fn download_from_resource(
         .map(|metadata| i64::try_from(metadata.len()).unwrap_or(i64::MAX))
         .unwrap_or(0);
 
-    // FUN-09: local bytes without this mirror's validators means cross-mirror
-    // (or pre-validator crash). Only continue when a primary checksum can
-    // detect corruption; otherwise truncate and restart.
+    // FUN-09 / FUN-55: continue only onto bytes this mirror wrote under the
+    // validator it is about to send as If-Range. FUN-09 asked whether the
+    // current mirror had *any* validators, which a mirror keeps after its own
+    // attempt failed: mirror B records an ETag and fails, mirror A restarts
+    // the file and is interrupted, and B's If-Range then gets 206 and appends
+    // B's bytes onto A's. A trusted primary checksum still allows a
+    // cross-mirror resume: verification rejects a mixed file before publish.
     let same_mirror_validators = metalink_if_range_value(resource);
-    if resume_from > 0
-        && same_mirror_validators.is_none()
-        && !file_has_trusted_primary_checksum(pool, &file.id).await?
-    {
-        fs::remove_file(temp_path).await.ok();
-        resume_from = 0;
+    if resume_from > 0 {
+        let written_here = read_temp_writer(temp_path)
+            .await
+            .is_some_and(|writer| writer.wrote(resource, same_mirror_validators.as_deref()));
+        if !written_here && !file_has_trusted_primary_checksum(pool, &file.id).await? {
+            clear_temp_writer(temp_path).await?;
+            fs::remove_file(temp_path).await.ok();
+            resume_from = 0;
+        }
     }
 
     let started = Instant::now();
@@ -1480,6 +1493,7 @@ async fn download_from_resource(
     let mut response = if resume_from > 0 && response.status() != StatusCode::PARTIAL_CONTENT {
         // If-Range miss or non-range server: never append a full body onto
         // existing temp bytes.
+        clear_temp_writer(temp_path).await?;
         fs::remove_file(temp_path).await.ok();
         resume_from = 0;
         let mut retry = client.get(&resource.url);
@@ -1505,15 +1519,32 @@ async fn download_from_resource(
         )?;
     }
     persist_metalink_resource_validators(pool, resource, &response).await?;
+    let writer = TempWriter {
+        resource_id: resource.id.clone(),
+        validator: validator_after_response(resource, &response),
+    };
 
     let out = if resume_from > 0 {
-        fs::OpenOptions::new()
+        let out = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(temp_path)
-            .await
+            .await;
+        // A same-mirror resume rewrites the identical record; a checksum-gated
+        // cross-mirror resume hands the file to this mirror.
+        record_temp_writer(temp_path, &writer).await?;
+        out
     } else {
-        fs::File::create(temp_path).await
+        // FUN-55: drop the old record before truncating and write the new one
+        // before the first byte. A crash in between leaves bytes without a
+        // record (the next attempt restarts), never bytes behind the record
+        // of a different mirror.
+        clear_temp_writer(temp_path).await?;
+        let out = fs::File::create(temp_path).await;
+        if out.is_ok() {
+            record_temp_writer(temp_path, &writer).await?;
+        }
+        out
     }
     .map_err(|e| {
         AppErrorPayload::disk_write_failed(format!("Could not open Metalink temp file: {e}"))
@@ -1613,6 +1644,9 @@ async fn download_from_resource(
     }
     verify_metalink_file(pool, file, temp_path).await?;
     finalize_download_file(temp_path, final_path).await?;
+    // FUN-55: the temp file is gone. A stale record would only be clutter
+    // because a fresh start always replaces it before writing.
+    let _ = clear_temp_writer(temp_path).await;
     emit_metalink_progress(
         app,
         pool,
@@ -1835,11 +1869,14 @@ fn parse_metalink_manifest(manifest_url: &str, text: &str) -> Result<MetalinkPro
     } else {
         "meta4"
     };
+    // FUN-43: no `trim_text`; element text is assembled across the
+    // `Text`/`GeneralRef` events quick-xml splits `&amp;` into (a mirror URL
+    // `?file=x.iso&amp;mirror=2` used to be stored as `mirror=2`), and
+    // attribute values are unescaped by `xml_text::find_attribute`.
     let mut reader = Reader::from_str(text);
-    reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
     let mut current_file: Option<ParsedMetalinkFile> = None;
-    let mut text_target: Option<String> = None;
+    let mut text_target: Option<(String, XmlText)> = None;
     let mut files = Vec::new();
 
     loop {
@@ -1851,7 +1888,9 @@ fn parse_metalink_manifest(manifest_url: &str, text: &str) -> Result<MetalinkPro
                         let file_name = attr_value(&event, "name").unwrap_or_default();
                         current_file = Some(ParsedMetalinkFile::new(file_name));
                     }
-                    "size" | "hash" | "url" => text_target = Some(name.clone()),
+                    "size" | "hash" | "url" => {
+                        text_target = Some((name.clone(), XmlText::default()));
+                    }
                     _ => {}
                 }
                 if name == "hash" {
@@ -1863,10 +1902,10 @@ fn parse_metalink_manifest(manifest_url: &str, text: &str) -> Result<MetalinkPro
                 if name == "url" {
                     if let Some(file) = current_file.as_mut() {
                         let priority = attr_value(&event, "priority")
-                            .and_then(|value| value.parse::<i64>().ok())
+                            .and_then(|value| value.trim().parse::<i64>().ok())
                             .or_else(|| {
                                 attr_value(&event, "preference")
-                                    .and_then(|value| value.parse::<i64>().ok())
+                                    .and_then(|value| value.trim().parse::<i64>().ok())
                                     .map(|value| 1_000_i64.saturating_sub(value))
                             })
                             .unwrap_or(DEFAULT_RESOURCE_PRIORITY);
@@ -1876,47 +1915,31 @@ fn parse_metalink_manifest(manifest_url: &str, text: &str) -> Result<MetalinkPro
                 }
             }
             Ok(Event::Text(event)) => {
-                if let (Some(file), Some(target)) = (current_file.as_mut(), text_target.as_deref())
-                {
-                    let text = event
-                        .decode()
-                        .map(|value| value.into_owned())
-                        .unwrap_or_default();
-                    match target {
-                        "size" => file.size = text.trim().parse::<i64>().unwrap_or(0).max(0),
-                        "hash" => {
-                            if let Some(algorithm) = file.pending_hash_algorithm {
-                                let value = text.trim().to_ascii_lowercase();
-                                if valid_checksum(&value, algorithm) {
-                                    file.checksums.push(MetalinkChecksum {
-                                        algorithm,
-                                        value,
-                                        weak: matches!(
-                                            algorithm,
-                                            ChecksumAlgorithm::Md5 | ChecksumAlgorithm::Sha1
-                                        ),
-                                    });
-                                }
-                            }
-                        }
-                        "url" => {
-                            let url = text.trim();
-                            if usable_metalink_resource(url) {
-                                file.resources.push(MetalinkResource {
-                                    url: url.to_string(),
-                                    priority: file.pending_resource_priority,
-                                    location: file.pending_resource_location.clone(),
-                                });
-                            }
-                        }
-                        _ => {}
-                    }
+                if let Some((_, value)) = text_target.as_mut() {
+                    value.push_text(&event);
+                }
+            }
+            Ok(Event::CData(event)) => {
+                if let Some((_, value)) = text_target.as_mut() {
+                    value.push_cdata(&event);
+                }
+            }
+            Ok(Event::GeneralRef(event)) => {
+                if let Some((_, value)) = text_target.as_mut() {
+                    value.push_reference(&event);
                 }
             }
             Ok(Event::End(event)) => {
                 let name = local_name(event.name().as_ref());
-                if matches!(name.as_str(), "size" | "hash" | "url") {
-                    text_target = None;
+                if text_target
+                    .as_ref()
+                    .is_some_and(|(target, _)| *target == name)
+                {
+                    if let (Some((target, value)), Some(file)) =
+                        (text_target.take(), current_file.as_mut())
+                    {
+                        file.apply_text(&target, value.finish());
+                    }
                 }
                 if name == "file" {
                     let Some(file) = current_file.take() else {
@@ -1973,6 +1996,36 @@ impl ParsedMetalinkFile {
         }
     }
 
+    /// Record the assembled text of a `size`, `hash` or `url` child element.
+    fn apply_text(&mut self, element: &str, text: String) {
+        match element {
+            "size" => self.size = text.parse::<i64>().unwrap_or(0).max(0),
+            "hash" => {
+                if let Some(algorithm) = self.pending_hash_algorithm {
+                    let value = text.to_ascii_lowercase();
+                    if valid_checksum(&value, algorithm) {
+                        self.checksums.push(MetalinkChecksum {
+                            algorithm,
+                            value,
+                            weak: matches!(
+                                algorithm,
+                                ChecksumAlgorithm::Md5 | ChecksumAlgorithm::Sha1
+                            ),
+                        });
+                    }
+                }
+            }
+            "url" if usable_metalink_resource(&text) => {
+                self.resources.push(MetalinkResource {
+                    url: text,
+                    priority: self.pending_resource_priority,
+                    location: self.pending_resource_location.clone(),
+                });
+            }
+            _ => {}
+        }
+    }
+
     fn finalize(mut self) -> Result<MetalinkFile, String> {
         let relative_path = sanitize_metalink_path(&self.name)?;
         if self.resources.is_empty() {
@@ -1993,11 +2046,9 @@ impl ParsedMetalinkFile {
 }
 
 fn attr_value(event: &quick_xml::events::BytesStart<'_>, name: &str) -> Option<String> {
-    event
-        .attributes()
-        .flatten()
-        .find(|attr| local_name(attr.key.as_ref()).eq_ignore_ascii_case(name))
-        .map(|attr| String::from_utf8_lossy(attr.value.as_ref()).to_string())
+    // FUN-43: unescaped, so `name="Tom &amp; Jerry.iso"` names the file
+    // `Tom & Jerry.iso`.
+    super::xml_text::find_attribute(event, name)
 }
 
 fn local_name(name: &[u8]) -> String {
@@ -2136,6 +2187,95 @@ async fn persist_metalink_resource_validators(
         return Ok(());
     }
     db::update_metalink_resource_validators(pool, &resource.id, etag, last_modified).await
+}
+
+/// FUN-55: which mirror wrote the bytes in a serial temp file, and the
+/// validator it would send as If-Range to continue them. Kept beside the
+/// temp file (`{temp}.writer`) so it travels with the bytes it describes.
+#[derive(Debug, Clone, PartialEq)]
+struct TempWriter {
+    resource_id: String,
+    validator: Option<String>,
+}
+
+impl TempWriter {
+    /// A resume is safe only when this mirror wrote the bytes and its
+    /// If-Range validator is the one recorded with them; without a validator
+    /// the server cannot tell us the content changed.
+    fn wrote(&self, resource: &db::MetalinkResourceRecord, validator: Option<&str>) -> bool {
+        self.resource_id == resource.id
+            && validator.is_some()
+            && self.validator.as_deref() == validator
+    }
+}
+
+async fn read_temp_writer(temp_path: &Path) -> Option<TempWriter> {
+    let bytes = fs::read(crate::download::artifacts::metalink_writer_path(temp_path))
+        .await
+        .ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    Some(TempWriter {
+        resource_id: value.get("resource")?.as_str()?.to_string(),
+        validator: value
+            .get("validator")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+    })
+}
+
+async fn record_temp_writer(temp_path: &Path, writer: &TempWriter) -> Result<(), String> {
+    let body = serde_json::json!({
+        "resource": writer.resource_id,
+        "validator": writer.validator,
+    })
+    .to_string();
+    let path = crate::download::artifacts::metalink_writer_path(temp_path);
+    let failed = |error: std::io::Error| {
+        AppErrorPayload::disk_write_failed(format!("Could not record the Metalink mirror: {error}"))
+            .command_error()
+    };
+    let mut out = fs::File::create(&path).await.map_err(failed)?;
+    out.write_all(body.as_bytes()).await.map_err(failed)?;
+    out.flush().await.map_err(failed)?;
+    // Synced before the first byte of the temp file is written.
+    out.sync_all().await.map_err(failed)
+}
+
+async fn clear_temp_writer(temp_path: &Path) -> Result<(), String> {
+    match fs::remove_file(crate::download::artifacts::metalink_writer_path(temp_path)).await {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(AppErrorPayload::disk_write_failed(format!(
+            "Could not clear the Metalink mirror record: {error}"
+        ))
+        .command_error()),
+    }
+}
+
+/// The If-Range value the next attempt on `resource` will send once this
+/// response's validators are stored (`update_metalink_resource_validators`
+/// keeps a stored value the response omits).
+fn validator_after_response(
+    resource: &db::MetalinkResourceRecord,
+    response: &reqwest::Response,
+) -> Option<String> {
+    let header = |name| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    let mut observed = resource.clone();
+    if let Some(etag) = header(ETAG) {
+        observed.etag = Some(etag);
+    }
+    if let Some(last_modified) = header(LAST_MODIFIED) {
+        observed.last_modified = Some(last_modified);
+    }
+    metalink_if_range_value(&observed)
 }
 
 async fn file_has_trusted_primary_checksum(
@@ -2295,6 +2435,44 @@ mod tests {
             "https://mirror1.example/one.bin"
         );
         assert_eq!(data.files[1].relative_path, "dir/two.bin");
+    }
+
+    #[test]
+    fn fun43_entities_in_urls_names_and_hashes_are_unescaped() {
+        let data = parse_metalink_manifest(
+            "https://example.com/files.meta4",
+            r#"
+            <metalink xmlns="urn:ietf:params:xml:ns:metalink">
+              <file name="Tom &amp; Jerry &#8212; S01.iso">
+                <size> 4 </size>
+                <hash type="sha-256">
+                  9f64a747e1b97f131fabb6b447296c9b6f0201e79fb3c5356e6c77e89b6a806a
+                </hash>
+                <url priority=" 1 " location="us&#45;east">https://cdn.example/get?file=x.iso&amp;mirror=2&#38;sig=a%2Bb</url>
+                <url priority="2"><![CDATA[https://alt.example/get?file=x.iso&mirror=3]]></url>
+              </file>
+            </metalink>
+            "#,
+        )
+        .expect("manifest");
+        let file = &data.files[0];
+        assert_eq!(file.relative_path, "Tom & Jerry \u{2014} S01.iso");
+        assert_eq!(file.size, 4);
+        assert_eq!(file.checksums.len(), 1);
+        let urls = file
+            .resources
+            .iter()
+            .map(|resource| resource.url.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            urls,
+            [
+                "https://cdn.example/get?file=x.iso&mirror=2&sig=a%2Bb",
+                "https://alt.example/get?file=x.iso&mirror=3",
+            ]
+        );
+        assert_eq!(file.resources[0].priority, 1);
+        assert_eq!(file.resources[0].location.as_deref(), Some("us-east"));
     }
 
     #[test]

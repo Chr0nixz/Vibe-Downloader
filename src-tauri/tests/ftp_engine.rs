@@ -94,6 +94,8 @@ struct FtpTestServer {
     addr: std::net::SocketAddr,
     stop: Arc<AtomicBool>,
     swap: Arc<Mutex<FtpSwapState>>,
+    /// SEC-19: control connections accepted, so a test can prove none was made.
+    connections: Arc<AtomicUsize>,
 }
 
 impl FtpTestServer {
@@ -105,10 +107,16 @@ impl FtpTestServer {
         let thread_stop = stop.clone();
         let swap: Arc<Mutex<FtpSwapState>> = Arc::new(Mutex::new(FtpSwapState::default()));
         let thread_swap = swap.clone();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let thread_connections = connections.clone();
         thread::spawn(move || {
             while !thread_stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        if thread_stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        thread_connections.fetch_add(1, Ordering::SeqCst);
                         let cfg = config.clone();
                         let swap = thread_swap.clone();
                         thread::spawn(move || handle_ftp_session(stream, cfg, swap));
@@ -117,7 +125,12 @@ impl FtpTestServer {
                 }
             }
         });
-        Self { addr, stop, swap }
+        Self {
+            addr,
+            stop,
+            swap,
+            connections,
+        }
     }
 
     /// ARC-42: replace a served file's content and MDTM so a resumed
@@ -1230,4 +1243,52 @@ async fn arc42_resume_rejects_size_change() {
         "a size-mismatched resume must not produce a final file"
     );
     fixture.pool.close().await;
+}
+
+/// SEC-19: a task that inherits a global http:// proxy used to fall through
+/// to a direct FTP connection, exposing the real address while the UI showed
+/// a proxy. It now fails with a stable code before any socket is opened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sec19_inherited_http_proxy_fails_instead_of_connecting_directly() {
+    let server = FtpTestServer::start(config_with_file("/file.bin", 1024));
+    let global = ResolvedProxyConfig {
+        mode: tauri_app_lib::proxy::AppProxyMode::Custom,
+        url: Some("http://127.0.0.1:9/".into()),
+        no_proxy: None,
+        username: None,
+        password: None,
+    };
+    let inherited = db::resolve_probe_proxy_config(&global, "ftp", None, None, None, None, None)
+        .expect("inherit resolves to the global proxy");
+
+    let mut request = new_probe_request(server.url("file.bin"));
+    request.proxy_config = Some(inherited.clone());
+    let error = new_engine()
+        .probe(request)
+        .await
+        .expect_err("FTP must not ignore an http proxy");
+    let payload: AppErrorPayload =
+        serde_json::from_str(&error.to_string()).expect("structured error");
+    assert_eq!(payload.code, "ftp_proxy_unsupported");
+    assert!(
+        !payload.recoverable,
+        "retrying meets the same configuration"
+    );
+
+    let directory = tauri_app_lib::download::probe_ftp_directory_url(
+        &format!("ftp://{}/pub/", server.addr),
+        inherited,
+        None,
+    )
+    .await
+    .expect_err("the directory probe refuses it too");
+    assert!(
+        directory.contains("ftp_proxy_unsupported"),
+        "got: {directory}"
+    );
+    assert_eq!(
+        server.connections.load(Ordering::SeqCst),
+        0,
+        "no direct connection may reach the server"
+    );
 }

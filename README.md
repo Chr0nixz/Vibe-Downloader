@@ -61,7 +61,7 @@ HTTP Basic Auth（`FUN-01`）、HTTP 系逐任务代理（`FUN-02`）与 DASH/FT
 - 下载时间窗、时间段限速和完成动作。时间窗会暂停和恢复服从计划的任务；关闭该功能会正确恢复由计划暂停的任务，且不会误恢复手动暂停的任务。
 - 虚拟化任务列表、游标分页、搜索、排序、状态和多维筛选、多选、批量操作和任务重排序。
 - 命令面板、任务详情、Chunks、Connections、Requests、Logs 和恢复动作。
-- Attention Center 与 Queue Center 两个专用工作区，分别处理需要关注的任务和队列编排。
+- Recovery Center 与 Queue Center 两个专用工作区，分别处理失败恢复和队列编排；需要处理的任务集中在“需要你”视图。
 - 站点规则与分类规则编辑器，含冲突分析、导入导出和 URL 试运行。
 - 设置页 11 个可折叠分区，含设置搜索、环境健康检查和数据备份/校验/恢复。
 - 系统托盘、通知、开机启动、关闭到托盘、剪贴板监控和启动恢复。
@@ -188,7 +188,7 @@ pnpm build:extensions
 | `pnpm dev:tauri` | 带详细 Rust 日志启动桌面应用 |
 | `pnpm typecheck` | TypeScript 类型检查 |
 | `pnpm lint` | Biome lint 和格式检查，不包含类型检查 |
-| `pnpm check:i18n` | 检查 7 个 locale 的 key、插值占位符和未翻译英文 |
+| `pnpm check:i18n` | 检查 7 个 locale 的 key、插值占位符和未翻译英文；CI 使用 `--stable-only`，只查 en 和 zh-CN |
 | `pnpm check` | typecheck、lint 和 i18n 组合检查（别名 `check:static`） |
 | `pnpm check:docs` | 文档一致性门禁：版本声明与阻断条目须与审计一致（ARC-18） |
 | `pnpm test:frontend` | 运行 Vitest |

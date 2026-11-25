@@ -1,6 +1,7 @@
 use std::{
+    io::Write,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Instant,
 };
@@ -15,7 +16,9 @@ use axum::{
     Router,
 };
 use futures_util::{SinkExt, StreamExt};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 use tauri::{AppHandle, Manager};
 use tokio::sync::{broadcast, Mutex};
 use uuid::Uuid;
@@ -28,12 +31,23 @@ use crate::{
 
 const BOOTSTRAP_FILE_NAME: &str = "vibe-downloader-browser-bridge.json";
 const BROWSER_WS_PORT: u16 = 48365;
+/// SEC-24: domain separation for the server's proof; `bridge-auth.js` in the
+/// extension uses the same string.
+pub const SERVER_PROOF_CONTEXT: &str = "vibe-bridge-server-proof:v1:";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowserBridgeBootstrap {
     pub ws_url: String,
+    /// Proves the extension to the server; sent in the WebSocket URL.
     pub token: String,
+    /// SEC-24: proves the server to the extension and is never sent over the
+    /// socket. The token is not enough for this: a process listening on a
+    /// stale port receives the token in the URL and could replay it.
+    pub server_key: String,
+    /// SEC-24: the app process that wrote this file. The native host ignores
+    /// the file once that process is gone (a crash leaves the file behind).
+    pub pid: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -46,8 +60,15 @@ pub struct BrowserRealtimeStatus {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", content = "payload", rename_all = "camelCase")]
 pub enum BrowserRealtimeEvent {
+    /// SEC-24: the first message on every socket, answering the client's
+    /// nonce. Never broadcast.
+    Hello {
+        proof: String,
+    },
     Ready(BrowserBridgeBootstrap),
-    TasksSnapshot { tasks: Vec<Task> },
+    TasksSnapshot {
+        tasks: Vec<Task>,
+    },
     TaskProgress(TaskProgressPayload),
     TaskUpdated(Box<Task>),
     QueueChanged,
@@ -105,6 +126,7 @@ fn origin_allowed(origin: Option<&str>) -> bool {
 #[derive(Debug)]
 pub struct BrowserRealtimeState {
     token: String,
+    server_key: String,
     bootstrap: Mutex<Option<BrowserBridgeBootstrap>>,
     connected_clients: Mutex<usize>,
     tx: broadcast::Sender<BrowserRealtimeEvent>,
@@ -116,6 +138,8 @@ impl BrowserRealtimeState {
         let (tx, _) = broadcast::channel(256);
         Arc::new(Self {
             token: Uuid::new_v4().to_string(),
+            // Two v4 UUIDs: 244 random bits from the OS generator.
+            server_key: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
             bootstrap: Mutex::new(None),
             connected_clients: Mutex::new(0),
             tx,
@@ -159,6 +183,47 @@ struct ServerState {
 #[derive(Debug, Deserialize)]
 struct WsQuery {
     token: String,
+    /// SEC-24: the client's challenge, answered by the `hello` message.
+    nonce: Option<String>,
+}
+
+/// SEC-24: the server's answer to a client nonce:
+/// hex(HMAC-SHA256(server_key, SERVER_PROOF_CONTEXT || nonce)).
+pub fn server_proof(server_key: &str, nonce: &str) -> String {
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(server_key.as_bytes())
+        .expect("HMAC accepts keys of any length");
+    mac.update(SERVER_PROOF_CONTEXT.as_bytes());
+    mac.update(nonce.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
+/// A client nonce is 32 to 128 lowercase hex digits; the extension sends 64.
+fn valid_client_nonce(nonce: &str) -> bool {
+    (32..=128).contains(&nonce.len())
+        && nonce
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Upgrade checks for the realtime socket, in order: extension origin
+/// (SEC-04), token, then a well-formed nonce (SEC-24). Returns the nonce.
+fn authorize_upgrade(
+    origin: Option<&str>,
+    query: WsQuery,
+    token: &str,
+) -> Result<String, axum::http::StatusCode> {
+    if !origin_allowed(origin) {
+        return Err(axum::http::StatusCode::FORBIDDEN);
+    }
+    if query.token != token {
+        return Err(axum::http::StatusCode::UNAUTHORIZED);
+    }
+    match query.nonce {
+        Some(nonce) if valid_client_nonce(&nonce) => Ok(nonce),
+        // An extension older than SEC-24 does not verify the server; it
+        // falls back to native messaging instead of using the bridge.
+        _ => Err(axum::http::StatusCode::BAD_REQUEST),
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -206,6 +271,8 @@ pub async fn start(app: AppHandle, realtime: Arc<BrowserRealtimeState>) -> Resul
     let bootstrap = BrowserBridgeBootstrap {
         ws_url: format!("ws://{local_addr}/browser/ws"),
         token: realtime.token.clone(),
+        server_key: realtime.server_key.clone(),
+        pid: std::process::id(),
     };
     *realtime.bootstrap.lock().await = Some(bootstrap.clone());
     write_bootstrap_file(&bootstrap)?;
@@ -215,11 +282,10 @@ pub async fn start(app: AppHandle, realtime: Arc<BrowserRealtimeState>) -> Resul
         let app_for_shutdown = app.clone();
         let shutdown_signal = async move {
             loop {
+                // ARC-72: only a committed exit stops the bridge; a revocable
+                // restart drain would otherwise end handoffs until relaunch.
                 if let Some(state) = app_for_shutdown.try_state::<crate::AppState>() {
-                    if state
-                        .quit_requested
-                        .load(std::sync::atomic::Ordering::SeqCst)
-                    {
+                    if state.lifecycle.exit_committed() {
                         break;
                     }
                 }
@@ -232,6 +298,7 @@ pub async fn start(app: AppHandle, realtime: Arc<BrowserRealtimeState>) -> Resul
         {
             tracing::error!(error = %error, "browser realtime bridge stopped");
         }
+        remove_bootstrap_file(&realtime);
     });
     Ok(())
 }
@@ -245,24 +312,28 @@ async fn ws_handler(
     // SEC-04: the token already gates the handshake; the Origin allowlist is
     // defense in depth against a stolen-token client that is not the
     // extension itself (regular web origins, sandboxed frames, raw sockets).
-    if !origin_allowed(
-        headers
-            .get(axum::http::header::ORIGIN)
-            .and_then(|value| value.to_str().ok()),
-    ) {
-        return axum::http::StatusCode::FORBIDDEN.into_response();
-    }
-    if query.token != state.realtime.token {
-        return axum::http::StatusCode::UNAUTHORIZED.into_response();
-    }
+    let origin = headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|value| value.to_str().ok());
+    let nonce = match authorize_upgrade(origin, query, &state.realtime.token) {
+        Ok(nonce) => nonce,
+        Err(status) => return status.into_response(),
+    };
     ws.max_message_size(64 * 1024)
-        .on_upgrade(move |socket| handle_socket(state, socket))
+        .on_upgrade(move |socket| handle_socket(state, socket, nonce))
 }
 
-async fn handle_socket(state: ServerState, socket: WebSocket) {
+async fn handle_socket(state: ServerState, socket: WebSocket, nonce: String) {
     *state.realtime.connected_clients.lock().await += 1;
     let (mut sender, mut receiver) = socket.split();
     let mut rx = state.realtime.tx.subscribe();
+
+    // SEC-24: answer the client's challenge first. The extension sends
+    // nothing (no handoff, no settings request) until this proof checks out.
+    let hello = BrowserRealtimeEvent::Hello {
+        proof: server_proof(&state.realtime.server_key, &nonce),
+    };
+    let _ = send_json(&mut sender, &hello).await;
 
     if let Some(bootstrap) = state.realtime.bootstrap().await {
         let _ = send_json(&mut sender, &BrowserRealtimeEvent::Ready(bootstrap)).await;
@@ -469,38 +540,57 @@ async fn send_json(
 }
 
 fn write_bootstrap_file(bootstrap: &BrowserBridgeBootstrap) -> Result<(), String> {
-    let path = bootstrap_file_path();
-    let raw = serde_json::to_string(bootstrap).map_err(|e| e.to_string())?;
-    // Remove any stale bootstrap file from a previous run.
-    // On Windows the file may be marked read-only, which blocks both
-    // overwrite and deletion — clear the flag before removing.
+    write_bootstrap_file_in(&private_runtime_dir(), bootstrap).map(|_| ())
+}
+
+/// SEC-24: the bootstrap file holds the bridge token and server key. It is
+/// written to a temporary name with `create_new` (mode 0600 on Unix, so there
+/// is no window with default permissions) inside a directory only the
+/// current user can use, then renamed into place.
+pub fn write_bootstrap_file_in(
+    dir: &Path,
+    bootstrap: &BrowserBridgeBootstrap,
+) -> Result<PathBuf, String> {
+    ensure_private_dir(dir)?;
+    let path = dir.join(BOOTSTRAP_FILE_NAME);
+    let raw = serde_json::to_vec(bootstrap).map_err(|e| e.to_string())?;
+    let temp = dir.join(format!(
+        ".{BOOTSTRAP_FILE_NAME}.{}.tmp",
+        Uuid::new_v4().simple()
+    ));
+    let written = create_private_file(&temp).and_then(|mut file| {
+        file.write_all(&raw)?;
+        file.sync_all()
+    });
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!(
+            "Could not write browser bridge bootstrap file at {}: {error}",
+            path.display()
+        ));
+    }
+    // On Windows the previous file is marked read-only, which blocks the
+    // rename over it — clear the flag and remove it first.
+    #[cfg(windows)]
     if path.exists() {
-        #[cfg(windows)]
-        {
-            if let Ok(metadata) = std::fs::metadata(&path) {
-                if metadata.permissions().readonly() {
-                    let mut perms = metadata.permissions();
-                    #[allow(clippy::permissions_set_readonly_false)]
-                    {
-                        perms.set_readonly(false);
-                    }
-                    let _ = std::fs::set_permissions(&path, perms);
+        if let Ok(metadata) = std::fs::metadata(&path) {
+            if metadata.permissions().readonly() {
+                let mut perms = metadata.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                {
+                    perms.set_readonly(false);
                 }
+                let _ = std::fs::set_permissions(&path, perms);
             }
         }
         let _ = std::fs::remove_file(&path);
     }
-    std::fs::write(&path, raw).map_err(|e| {
-        format!(
-            "Could not write browser bridge bootstrap file at {}: {e}",
+    if let Err(error) = std::fs::rename(&temp, &path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!(
+            "Could not publish browser bridge bootstrap file at {}: {error}",
             path.display()
-        )
-    })?;
-    // Restrict the token file to read-only to limit tampering by other local processes.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400));
+        ));
     }
     #[cfg(windows)]
     {
@@ -518,7 +608,127 @@ fn write_bootstrap_file(bootstrap: &BrowserBridgeBootstrap) -> Result<(), String
             );
         }
     }
-    Ok(())
+    Ok(path)
+}
+
+/// SEC-24: remove the bootstrap file when the app exits, so the native host
+/// cannot hand the extension a port that another process may take over.
+/// Only this instance's file is removed (matched by token).
+pub fn remove_bootstrap_file(realtime: &BrowserRealtimeState) {
+    remove_bootstrap_file_in(&private_runtime_dir(), &realtime.token);
+}
+
+pub fn remove_bootstrap_file_in(dir: &Path, token: &str) {
+    let path = dir.join(BOOTSTRAP_FILE_NAME);
+    match read_bootstrap_file_in(dir) {
+        Ok(bootstrap) if bootstrap.token == token => {}
+        _ => return,
+    }
+    #[cfg(windows)]
+    if let Ok(metadata) = std::fs::metadata(&path) {
+        let mut perms = metadata.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        {
+            perms.set_readonly(false);
+        }
+        let _ = std::fs::set_permissions(&path, perms);
+    }
+    if let Err(error) = std::fs::remove_file(&path) {
+        tracing::warn!(error = %error, "could not remove browser bridge bootstrap file");
+    }
+}
+
+/// Create a new file that only the current user can read (mode 0600 on
+/// Unix; Windows relies on the per-user temp directory and the DACL).
+pub fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// SEC-24: per-user directory for the bridge bootstrap file and browser
+/// handoff files. `temp_dir()` is shared by every user on Linux (`/tmp`), so
+/// on Unix the directory name carries the user id and `ensure_private_dir`
+/// refuses one owned by someone else.
+pub fn private_runtime_dir() -> PathBuf {
+    private_runtime_dir_in(&std::env::temp_dir())
+}
+
+pub fn private_runtime_dir_in(base: &Path) -> PathBuf {
+    #[cfg(unix)]
+    {
+        base.join(format!("vibe-downloader-{}", current_uid()))
+    }
+    #[cfg(not(unix))]
+    {
+        base.join("vibe-downloader")
+    }
+}
+
+/// Browser handoff files written by the native host. Tests isolate it with
+/// `VIBE_DOWNLOADER_HANDOFF_DIR`.
+pub fn handoff_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("VIBE_DOWNLOADER_HANDOFF_DIR") {
+        return PathBuf::from(dir);
+    }
+    private_runtime_dir().join("handoff")
+}
+
+/// Create the handoff directory if needed and check that it, and the
+/// per-user directory above it, belong to the current user alone.
+pub fn ensure_handoff_dir() -> Result<PathBuf, String> {
+    let dir = handoff_dir();
+    if std::env::var_os("VIBE_DOWNLOADER_HANDOFF_DIR").is_none() {
+        ensure_private_dir(&private_runtime_dir())?;
+    }
+    ensure_private_dir(&dir)?;
+    Ok(dir)
+}
+
+#[cfg(unix)]
+fn current_uid() -> u32 {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// Create `dir` (mode 0700 on Unix) if it does not exist, then check that it
+/// is a real directory owned by the current user and closed to everyone
+/// else. A directory planted by another user is refused, not reused.
+pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+        let metadata = std::fs::symlink_metadata(dir)
+            .map_err(|e| format!("Could not inspect {}: {e}", dir.display()))?;
+        if !metadata.file_type().is_dir() {
+            return Err(format!("{} is not a directory.", dir.display()));
+        }
+        if metadata.uid() != current_uid() {
+            return Err(format!(
+                "{} belongs to another user; refusing to use it.",
+                dir.display()
+            ));
+        }
+        if metadata.mode() & 0o077 != 0 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("Could not restrict {}: {e}", dir.display()))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))
+    }
 }
 
 #[cfg(windows)]
@@ -631,7 +841,11 @@ fn current_process_user_sid() -> Result<Vec<u8>, String> {
 }
 
 pub fn read_bootstrap_file() -> Result<BrowserBridgeBootstrap, String> {
-    let path = bootstrap_file_path();
+    read_bootstrap_file_in(&private_runtime_dir())
+}
+
+pub fn read_bootstrap_file_in(dir: &Path) -> Result<BrowserBridgeBootstrap, String> {
+    let path = dir.join(BOOTSTRAP_FILE_NAME);
     let raw = std::fs::read_to_string(&path).map_err(|e| {
         format!(
             "Could not read browser bridge bootstrap file at {}: {e}",
@@ -641,13 +855,194 @@ pub fn read_bootstrap_file() -> Result<BrowserBridgeBootstrap, String> {
     serde_json::from_str(&raw).map_err(|e| format!("Invalid browser bridge bootstrap file: {e}"))
 }
 
+/// SEC-24: the bootstrap of a running app, for the native host. A file left
+/// by a crashed app (its process is gone) or in a directory that is not
+/// private to this user is refused.
+pub fn read_live_bootstrap_in(dir: &Path) -> Result<BrowserBridgeBootstrap, String> {
+    ensure_private_dir(dir)?;
+    let bootstrap = read_bootstrap_file_in(dir)?;
+    if !process_is_running(bootstrap.pid) {
+        return Err("The browser bridge bootstrap file is stale.".to_string());
+    }
+    Ok(bootstrap)
+}
+
+pub fn read_live_bootstrap() -> Result<BrowserBridgeBootstrap, String> {
+    read_live_bootstrap_in(&private_runtime_dir())
+}
+
+#[cfg(unix)]
+fn process_is_running(pid: u32) -> bool {
+    // pid 0 and negative values address process groups, not one process.
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: signal 0 only checks that the process exists and that we may
+    // signal it; a process of another user (EPERM) is not our app.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// Windows: not checked yet; the file is removed on exit, and the extension
+/// still refuses a server that cannot prove the server key.
+#[cfg(not(unix))]
+fn process_is_running(_pid: u32) -> bool {
+    true
+}
+
 pub fn bootstrap_file_path() -> PathBuf {
-    std::env::temp_dir().join(BOOTSTRAP_FILE_NAME)
+    private_runtime_dir().join(BOOTSTRAP_FILE_NAME)
 }
 
 #[cfg(test)]
 mod bridge_guards_tests {
     use super::*;
+
+    const NONCE: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn query(token: &str, nonce: Option<&str>) -> WsQuery {
+        WsQuery {
+            token: token.to_string(),
+            nonce: nonce.map(str::to_string),
+        }
+    }
+
+    fn temp_base(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vibe-bridge-{label}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp base");
+        dir
+    }
+
+    fn bootstrap(pid: u32) -> BrowserBridgeBootstrap {
+        BrowserBridgeBootstrap {
+            ws_url: "ws://127.0.0.1:48365/browser/ws".to_string(),
+            token: "token-a".to_string(),
+            server_key: "vibe-test-server-key".to_string(),
+            pid,
+        }
+    }
+
+    /// SEC-24: the same vector is checked against the extension's WebCrypto
+    /// implementation in `scripts/extension-bridge-auth.test.mjs`.
+    #[test]
+    fn sec24_server_proof_matches_the_shared_vector() {
+        assert_eq!(
+            server_proof("vibe-test-server-key", NONCE),
+            "74d07b0ef0907ef6ca55255b88a30e6d2d97e9173f50a8304a92d683a8f58feb"
+        );
+        assert_ne!(
+            server_proof("another-key", NONCE),
+            server_proof("vibe-test-server-key", NONCE)
+        );
+    }
+
+    /// SEC-24: the socket opens only for an extension origin, the current
+    /// token and a well-formed nonce; the nonce is what the hello answers.
+    #[test]
+    fn sec24_upgrade_requires_origin_token_and_nonce() {
+        use axum::http::StatusCode;
+        let origin = Some("chrome-extension://abcdef");
+        assert_eq!(
+            authorize_upgrade(origin, query("token-a", Some(NONCE)), "token-a"),
+            Ok(NONCE.to_string())
+        );
+        assert_eq!(
+            authorize_upgrade(
+                Some("https://evil.example"),
+                query("token-a", Some(NONCE)),
+                "token-a"
+            ),
+            Err(StatusCode::FORBIDDEN)
+        );
+        assert_eq!(
+            authorize_upgrade(origin, query("token-b", Some(NONCE)), "token-a"),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+        for nonce in [
+            None,
+            Some("abc"),
+            Some(&NONCE.to_ascii_uppercase()[..]),
+            Some("zz".repeat(32).as_str()),
+        ] {
+            assert_eq!(
+                authorize_upgrade(origin, query("token-a", nonce), "token-a"),
+                Err(StatusCode::BAD_REQUEST),
+                "{nonce:?}"
+            );
+        }
+    }
+
+    /// SEC-24: the bootstrap file is created owner-only inside an
+    /// owner-only directory, is refused once its process is gone, and exit
+    /// removes only this instance's file.
+    #[cfg(unix)]
+    #[test]
+    fn sec24_bootstrap_file_is_private_live_and_removed_on_exit() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = temp_base("bootstrap");
+        let dir = private_runtime_dir_in(&base);
+        let path =
+            write_bootstrap_file_in(&dir, &bootstrap(std::process::id())).expect("write bootstrap");
+        let mode = |path: &Path| {
+            std::fs::metadata(path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(
+            read_live_bootstrap_in(&dir)
+                .expect("live bootstrap")
+                .server_key,
+            "vibe-test-server-key"
+        );
+
+        // A crashed app leaves its file behind; its pid no longer runs.
+        let mut child = std::process::Command::new("true").spawn().expect("spawn");
+        let dead_pid = child.id();
+        child.wait().expect("wait");
+        write_bootstrap_file_in(&dir, &bootstrap(dead_pid)).expect("rewrite bootstrap");
+        assert!(
+            read_live_bootstrap_in(&dir).is_err(),
+            "stale file must be refused"
+        );
+
+        remove_bootstrap_file_in(&dir, "token-b");
+        assert!(path.exists(), "another instance's file is kept");
+        remove_bootstrap_file_in(&dir, "token-a");
+        assert!(!path.exists(), "exit removes this instance's file");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// SEC-24: a world-readable directory of ours is closed again; a symlink
+    /// planted at the directory's name is refused.
+    #[cfg(unix)]
+    #[test]
+    fn sec24_private_dir_is_tightened_or_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = temp_base("private-dir");
+        let open = base.join("open");
+        std::fs::create_dir_all(&open).expect("create open dir");
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+        ensure_private_dir(&open).expect("own directory is tightened");
+        assert_eq!(
+            std::fs::metadata(&open)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&open, &link).expect("symlink");
+        assert!(ensure_private_dir(&link).is_err(), "a symlink is not used");
+        let _ = std::fs::remove_dir_all(base);
+    }
 
     #[test]
     fn limiter_enforces_burst_then_refills_over_time() {

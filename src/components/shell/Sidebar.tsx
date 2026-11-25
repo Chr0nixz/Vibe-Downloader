@@ -105,6 +105,7 @@ export function Sidebar({ onNewDownload }: { onNewDownload?: () => void }) {
   // fast path in patchTasksBatch (same ref when aggregate stats unchanged).
   const taskStats = useTaskDataStore((s) => s.globalTaskStats ?? s.taskStats);
 
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(() => {
     try {
       return localStorage.getItem(COLLAPSE_KEY) === "1";
@@ -139,6 +140,10 @@ export function Sidebar({ onNewDownload }: { onNewDownload?: () => void }) {
   const otherViewsActive = otherTaskFilterItems.some((item) => item.id === nav);
   const mobileMoreActive =
     mobileMoreItems.some((item) => item.id === nav) || nav === settingsItem.id || nav === aboutItem.id;
+  const chooseFromMoreMenu = (id: NavFilter) => {
+    setNav(id);
+    setMoreMenuOpen(false);
+  };
 
   useEffect(() => {
     if (otherViewsActive) setOtherViewsExpanded(true);
@@ -337,7 +342,7 @@ export function Sidebar({ onNewDownload }: { onNewDownload?: () => void }) {
               onClick={() => setNav(item.id)}
             />
           ))}
-          <Popover>
+          <Popover open={moreMenuOpen} onOpenChange={setMoreMenuOpen}>
             <PopoverTrigger asChild>
               <Button
                 type="button"
@@ -360,7 +365,7 @@ export function Sidebar({ onNewDownload }: { onNewDownload?: () => void }) {
                   label={t(item.labelKey)}
                   active={nav === item.id}
                   count={counts[item.id] ?? 0}
-                  onClick={() => setNav(item.id)}
+                  onClick={() => chooseFromMoreMenu(item.id)}
                 />
               ))}
               <div className="my-1 h-px bg-border-subtle" aria-hidden />
@@ -368,13 +373,13 @@ export function Sidebar({ onNewDownload }: { onNewDownload?: () => void }) {
                 item={settingsItem}
                 label={t(settingsItem.labelKey)}
                 active={nav === "settings"}
-                onClick={() => setNav("settings")}
+                onClick={() => chooseFromMoreMenu("settings")}
               />
               <MobileNavMenuItem
                 item={aboutItem}
                 label={t(aboutItem.labelKey)}
                 active={nav === "about"}
-                onClick={() => setNav("about")}
+                onClick={() => chooseFromMoreMenu("about")}
               />
             </PopoverContent>
           </Popover>

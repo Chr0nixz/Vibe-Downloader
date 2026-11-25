@@ -213,7 +213,50 @@ export function failureCategoryFromCode(code: string | null | undefined): TaskFa
   return "other";
 }
 
-function compareTasks(a: Task, b: Task, sortKey: TaskSortKey, direction: TaskSortDirection): number {
+/**
+ * The default list order: what needs the user, what is moving, what is waiting
+ * its turn, what is on hold, what is done. Mirrors STATUS_GROUP_SQL in
+ * src-tauri/src/db/task_records.rs.
+ */
+export function statusGroup(status: Task["status"]): number {
+  switch (status) {
+    case "needs_attention":
+    case "failed":
+      return 0;
+    case "downloading":
+    case "retrying":
+    case "waiting_network":
+      return 1;
+    case "queued":
+      return 2;
+    case "paused":
+      return 3;
+    case "completed":
+      return 4;
+    default:
+      return 5;
+  }
+}
+
+function statusGroupTime(task: Pick<Task, "completedAt" | "createdAt">): string {
+  return task.completedAt ?? task.createdAt;
+}
+
+/** Whether a task's place in the status-group order differs between two versions of it. */
+export function statusGroupPlaceChanged(before: Task, after: Task): boolean {
+  return statusGroup(before.status) !== statusGroup(after.status) || statusGroupTime(before) !== statusGroupTime(after);
+}
+
+export function compareTasks(a: Task, b: Task, sortKey: TaskSortKey, direction: TaskSortDirection): number {
+  if (sortKey === "status") {
+    const group = statusGroup(a.status) - statusGroup(b.status);
+    if (group !== 0) return direction === "asc" ? group : -group;
+    // A group always reads newest first. SQLite compares these as text, so this does too.
+    const timeA = statusGroupTime(a);
+    const timeB = statusGroupTime(b);
+    if (timeA !== timeB) return timeA < timeB ? 1 : -1;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  }
   const multiplier = direction === "asc" ? 1 : -1;
   let result = 0;
   switch (sortKey) {
@@ -229,9 +272,6 @@ function compareTasks(a: Task, b: Task, sortKey: TaskSortKey, direction: TaskSor
     case "speed":
       result = a.speedBps - b.speedBps;
       break;
-    case "status":
-      result = statusRank(a.status) - statusRank(b.status);
-      break;
     default:
       result = Date.parse(a.updatedAt) - Date.parse(b.updatedAt);
       break;
@@ -241,27 +281,4 @@ function compareTasks(a: Task, b: Task, sortKey: TaskSortKey, direction: TaskSor
 
 function progressValue(task: Task): number {
   return task.totalSize > 0 ? task.downloadedBytes / task.totalSize : 0;
-}
-
-function statusRank(status: Task["status"]): number {
-  switch (status) {
-    case "downloading":
-      return 0;
-    case "retrying":
-      return 1;
-    case "queued":
-      return 2;
-    case "paused":
-      return 3;
-    case "waiting_network":
-      return 4;
-    case "needs_attention":
-      return 5;
-    case "failed":
-      return 6;
-    case "completed":
-      return 7;
-    default:
-      return 8;
-  }
 }

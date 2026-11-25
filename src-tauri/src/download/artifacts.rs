@@ -31,6 +31,10 @@ pub const STAGING_DIR_NAME: &str = ".vibe-staging";
 pub const PUBLISH_STAGING_SUFFIX: &str = ".staging";
 /// Metalink parallel workers write `{temp}.part-{N}` beside the temp file.
 pub const METALINK_PART_INFIX: &str = ".part-";
+/// FUN-55: `{temp}.writer` records which Metalink mirror wrote the bytes in a
+/// serial temp file, so a resume never appends one mirror's bytes onto
+/// another's.
+pub const METALINK_WRITER_SUFFIX: &str = ".writer";
 /// ARC-39: per-task BT DHT persistence files in the system temp dir. The file
 /// name hashes the session key, so there is no task mapping — age is the only
 /// safe reclaim signal.
@@ -60,6 +64,16 @@ pub fn task_temp_file_path(final_path: &Path, task_id: &str) -> PathBuf {
 /// Legacy temp path used before ARC-02 (`{final}.vibe-downloading`).
 pub fn legacy_temp_file_path(final_path: &Path) -> PathBuf {
     PathBuf::from(format!("{}{TEMP_DOWNLOAD_SUFFIX}", final_path.display()))
+}
+
+/// FUN-55: the writer record kept beside a Metalink temp file.
+pub fn metalink_writer_path(temp_path: &Path) -> PathBuf {
+    let mut name = temp_path
+        .file_name()
+        .map(|value| value.to_os_string())
+        .unwrap_or_default();
+    name.push(METALINK_WRITER_SUFFIX);
+    temp_path.with_file_name(name)
 }
 
 /// HLS/DASH staging directory isolated per task under the save directory.
@@ -96,6 +110,8 @@ pub enum TempArtifactIdentity {
     PublishStaging { final_stem: String, token: String },
     /// `{temp}.part-{index}` metalink worker part (ARC-24 layout).
     MetalinkPart { host_stem: String, index: u64 },
+    /// `{temp}.writer` metalink writer record (FUN-55).
+    MetalinkWriter { host_stem: String },
 }
 
 /// Classify a file name. Order matters: `.part-{n}` is tested first because a
@@ -110,6 +126,13 @@ pub fn classify_artifact_name(name: &str) -> Option<TempArtifactIdentity> {
     if let Some((host_stem, index)) = split_metalink_part(name) {
         if host_stem.ends_with(TEMP_DOWNLOAD_SUFFIX) {
             return Some(TempArtifactIdentity::MetalinkPart { host_stem, index });
+        }
+    }
+    if let Some(host_stem) = name.strip_suffix(METALINK_WRITER_SUFFIX) {
+        if host_stem.ends_with(TEMP_DOWNLOAD_SUFFIX) {
+            return Some(TempArtifactIdentity::MetalinkWriter {
+                host_stem: host_stem.to_string(),
+            });
         }
     }
     if let Some(rest) = name.strip_suffix(TEMP_DOWNLOAD_SUFFIX) {
@@ -240,7 +263,8 @@ pub fn resolve_ownership(
             }
             claim_by_final_path(tasks, &candidate_final)
         }
-        TempArtifactIdentity::MetalinkPart { host_stem, .. } => {
+        TempArtifactIdentity::MetalinkPart { host_stem, .. }
+        | TempArtifactIdentity::MetalinkWriter { host_stem } => {
             let host_path = Path::new(dir_str.as_ref()).join(host_stem);
             let host_str = host_path.to_string_lossy();
             // The part belongs to whatever live task owns the host temp file:
@@ -312,7 +336,8 @@ fn claim_by_final_path(tasks: &[ArtifactTaskRef], candidate_final: &str) -> Owne
 // ---------------------------------------------------------------------------
 
 /// Derive every auxiliary artifact of one task from its record: the HLS/DASH
-/// staging directory and metalink `.part-N` siblings of its temp file(s).
+/// staging directory and metalink `.part-N` and `.writer` siblings of its
+/// temp file(s).
 ///
 /// Callers use this for task deletion, restart-from-beginning, and the
 /// abandon-resume cleanup so all three share one enumeration instead of the
@@ -344,12 +369,13 @@ pub async fn task_auxiliary_artifacts(
                 continue;
             };
             let prefix = format!("{temp_name}{METALINK_PART_INFIX}");
+            let writer = format!("{temp_name}{METALINK_WRITER_SUFFIX}");
             let Ok(mut entries) = tokio::fs::read_dir(parent).await else {
                 continue;
             };
             while let Ok(Some(entry)) = entries.next_entry().await {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with(&prefix) {
+                if name.starts_with(&prefix) || name == writer {
                     artifacts.push(parent.join(&name));
                 }
             }
@@ -542,7 +568,11 @@ fn artifact_kind_for(identity: &TempArtifactIdentity) -> ArtifactKind {
         TempArtifactIdentity::TempFile { .. } => ArtifactKind::TempFile,
         TempArtifactIdentity::LegacyTempFile { .. } => ArtifactKind::LegacyTempFile,
         TempArtifactIdentity::PublishStaging { .. } => ArtifactKind::PublishStaging,
-        TempArtifactIdentity::MetalinkPart { .. } => ArtifactKind::MetalinkPart,
+        // The writer record is a few bytes of resume bookkeeping for the same
+        // temp file a part belongs to; it is reported under the part kind.
+        TempArtifactIdentity::MetalinkPart { .. } | TempArtifactIdentity::MetalinkWriter { .. } => {
+            ArtifactKind::MetalinkPart
+        }
     }
 }
 
@@ -758,6 +788,18 @@ mod tests {
                 index: 3,
             }
         );
+        let writer = classify_artifact_name(&format!("ubuntu.iso.{id}.vibe-downloading.writer"))
+            .expect("writer");
+        assert_eq!(
+            writer,
+            TempArtifactIdentity::MetalinkWriter {
+                host_stem: format!("ubuntu.iso.{id}.vibe-downloading"),
+            }
+        );
+        assert_eq!(
+            metalink_writer_path(Path::new("/d/ubuntu.iso.vibe-downloading")),
+            Path::new("/d/ubuntu.iso.vibe-downloading.writer")
+        );
     }
 
     #[test]
@@ -769,6 +811,7 @@ mod tests {
         // User files that merely look like artifacts must never classify —
         // otherwise the sweep would delete them as orphans.
         assert!(classify_artifact_name("notes.part-1").is_none());
+        assert!(classify_artifact_name("story.writer").is_none());
         assert!(classify_artifact_name("release.part-12").is_none());
         assert!(classify_artifact_name("foo.bar.staging").is_none());
     }
@@ -859,6 +902,21 @@ mod tests {
             resolve_ownership(&identity, dir, &resumable),
             Ownership::Keep {
                 owner_task_id: id.to_string(),
+            }
+        );
+        // FUN-55: the writer record follows the same host temp file.
+        let writer =
+            classify_artifact_name(&format!("file.bin.{id}{TEMP_DOWNLOAD_SUFFIX}.writer")).unwrap();
+        assert_eq!(
+            resolve_ownership(&writer, dir, &resumable),
+            Ownership::Keep {
+                owner_task_id: id.to_string(),
+            }
+        );
+        assert_eq!(
+            resolve_ownership(&writer, dir, &[]),
+            Ownership::Reclaimable {
+                owner_task_id: None
             }
         );
     }

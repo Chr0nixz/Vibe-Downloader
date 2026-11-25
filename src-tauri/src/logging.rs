@@ -8,6 +8,34 @@ use tracing_subscriber::{filter::EnvFilter, layer::SubscriberExt, Layer};
 
 static INIT: Once = Once::new();
 
+/// SEC-29: crates whose verbose output contains credentials. suppaftp logs
+/// every control command at trace level, `PASS <password>` included, and the
+/// log plugin runs at Trace in debug builds, writing to the log file, the
+/// webview console and stdout. These caps apply in every build.
+pub const LOG_LEVEL_CAPS: &[(&str, log::LevelFilter)] = &[("suppaftp", log::LevelFilter::Info)];
+
+pub fn with_log_level_caps(mut builder: tauri_plugin_log::Builder) -> tauri_plugin_log::Builder {
+    for (target, level) in LOG_LEVEL_CAPS {
+        builder = builder.level_for(*target, *level);
+    }
+    builder
+}
+
+/// Whether a record from `target` at `level` passes the caps, using the log
+/// plugin's module-prefix match (`suppaftp` covers `suppaftp::…`). Lets tests
+/// check real records against [`LOG_LEVEL_CAPS`].
+pub fn passes_log_level_caps(target: &str, level: log::Level) -> bool {
+    LOG_LEVEL_CAPS
+        .iter()
+        .filter(|(module, _)| {
+            target == *module
+                || target
+                    .strip_prefix(module)
+                    .is_some_and(|rest| rest.starts_with("::"))
+        })
+        .all(|(_, cap)| level <= *cap)
+}
+
 pub fn init_logging<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     let mut init_error: Option<String> = None;
     INIT.call_once(|| {
@@ -223,7 +251,23 @@ impl tracing::field::Visit for EventVisitor {
 
 #[cfg(test)]
 mod tests {
-    use super::sanitize_url;
+    use super::{passes_log_level_caps, sanitize_url};
+
+    /// SEC-29: suppaftp sends `PASS <password>` at trace level; the cap drops
+    /// everything below Info from it and its modules, and nothing else.
+    #[test]
+    fn sec29_suppaftp_is_capped_at_info() {
+        let module = "suppaftp::async_ftp::tokio_ftp";
+        assert!(!passes_log_level_caps(module, log::Level::Trace));
+        assert!(!passes_log_level_caps(module, log::Level::Debug));
+        assert!(passes_log_level_caps(module, log::Level::Info));
+        assert!(!passes_log_level_caps("suppaftp", log::Level::Trace));
+        assert!(passes_log_level_caps("suppaftp_other", log::Level::Trace));
+        assert!(passes_log_level_caps(
+            "vibe_downloader::download",
+            log::Level::Trace
+        ));
+    }
 
     // ENG-04: sanitize_url is the only thing standing between a credential
     // and the log file, and it had zero coverage before this.

@@ -511,6 +511,41 @@ describe("TaskRow recovery actions", () => {
     expect(screen.getByText("recovery.restartCost")).toBeInTheDocument();
   });
 
+  it("keeps the price of a restart in compact density, in its short form", () => {
+    const failed = {
+      ...makeTask(),
+      status: "failed" as const,
+      errorMessage: "Resume unavailable",
+      errorCode: "resume_unavailable",
+      recoveryActions: ["restart"] as Task["recoveryActions"],
+      speedBps: 0,
+      downloadedBytes: 512,
+    };
+
+    renderRow({ task: failed, compact: true });
+
+    expect(screen.getByText("recovery.restartCostShort")).toBeInTheDocument();
+    expect(screen.queryByText("recovery.restartCost")).not.toBeInTheDocument();
+    // The button still states the full cost on hover.
+    expect(screen.getByRole("button", { name: "recovery.restart" })).toHaveAttribute("title", "recovery.restartCost");
+  });
+
+  it("claims no restart cost in compact density while nothing is on disk", () => {
+    const failed = {
+      ...makeTask(),
+      status: "failed" as const,
+      errorMessage: "Resume unavailable",
+      errorCode: "resume_unavailable",
+      recoveryActions: ["restart"] as Task["recoveryActions"],
+      speedBps: 0,
+      downloadedBytes: 0,
+    };
+
+    renderRow({ task: failed, compact: true });
+
+    expect(screen.queryByText("recovery.restartCostShort")).not.toBeInTheDocument();
+  });
+
   it("opens the remaining fixes in place when two or more are hidden", () => {
     const failed = {
       ...makeTask(),

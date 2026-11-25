@@ -5,7 +5,7 @@ import type { RecoveryAction } from "@/generated/bindings";
 import { formatBytes } from "@/lib/utils";
 import { useToastStore } from "@/stores/toast-store";
 import type { Task } from "@/types/task";
-import { restartCost, TaskRecoveryActions } from "./TaskRecoveryActions";
+import { restartCost, restartCostShort, TaskRecoveryActions } from "./TaskRecoveryActions";
 
 // Mock react-i18next: keep original exports (initReactI18next etc.) but
 // override useTranslation to return the key as-is for assertions.
@@ -219,6 +219,11 @@ describe("TaskRecoveryActions", () => {
       downloaded: formatBytes(downloaded),
     });
     expect(restartCost({ downloadedBytes: 0, totalSize: total }, t)).toBeNull();
+    expect(restartCostShort({ downloadedBytes: downloaded }, t)).toEqual({
+      key: "recovery.restartCostShort",
+      downloaded: formatBytes(downloaded),
+    });
+    expect(restartCostShort({ downloadedBytes: 0 }, t)).toBeNull();
   });
 
   it("toasts copy failure instead of swallowing clipboard errors (UX-24)", async () => {

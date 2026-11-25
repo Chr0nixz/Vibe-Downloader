@@ -95,7 +95,7 @@ export function SpeedLimitControl({ open, onOpenChange }: { open: boolean; onOpe
           )}
           {/* An active cap is state the user must see at any width; "No speed
               limit" is the default and folds into the icon on a narrow bar. */}
-          <span className={cn("truncate", currentLimit > 0 ? undefined : "hidden sm:inline")}>{label}</span>
+          <span className={cn("truncate", currentLimit > 0 ? undefined : "hidden md:inline")}>{label}</span>
         </Button>
       </PopoverTrigger>
       {/* The status bar is flush with the window's bottom edge, so the panel has

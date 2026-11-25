@@ -86,9 +86,18 @@ enum FtpSecurityMode {
     ImplicitTls,
 }
 
-enum FtpSession {
+enum FtpControl {
     Plain(AsyncFtpStream),
     Secure(AsyncRustlsFtpStream),
+}
+
+/// ARC-76: a logged-in FTP control connection. Every command after login runs
+/// through [`bounded_command`], so a server (or a NAT box) that stops answering
+/// fails the operation within the command timeout, and a pause or cancel
+/// interrupts it at once instead of waiting for a reply that never comes.
+struct FtpSession {
+    control: FtpControl,
+    cancel_token: Option<tokio_util::sync::CancellationToken>,
 }
 
 #[derive(Debug)]
@@ -324,14 +333,14 @@ async fn probe_ftp_directory_inner(
     match session.mlsd(None).await {
         Ok(values) => {
             diagnostics.push(format!("MLSD returned {} entries", values.len()));
-            entries = ftp_directory_entries(&target, values);
+            entries = ftp_directory_entries(&target, values, ListingFormat::Mlsd);
         }
         Err(error) => {
             diagnostics.push(format!("MLSD failed: {error}"));
             match session.list(None).await {
                 Ok(values) => {
                     diagnostics.push(format!("LIST returned {} entries", values.len()));
-                    entries = ftp_directory_entries(&target, values);
+                    entries = ftp_directory_entries(&target, values, ListingFormat::List);
                 }
                 Err(error) => diagnostics.push(format!("LIST failed: {error}")),
             }
@@ -1340,6 +1349,98 @@ mod tests {
         assert!(payload.recoverable);
     }
 
+    /// FUN-52: names come from the listing structure. The old parser returned
+    /// the whole LIST line as the name.
+    #[test]
+    fn fun52_listing_lines_yield_exact_names() {
+        use ListingFormat::{List, Mlsd};
+        /// (line, source command, expected (name, is_directory) or skipped)
+        type Case = (&'static str, ListingFormat, Option<(&'static str, bool)>);
+        let cases: [Case; 13] = [
+            (
+                "-rw-r--r--   1 owner group     5 Jan 01 00:00 a.bin",
+                List,
+                Some(("a.bin", false)),
+            ),
+            (
+                "-rw-r--r--   1 owner group  1024 Nov  5  2025 release notes.txt",
+                List,
+                Some(("release notes.txt", false)),
+            ),
+            (
+                "drwxr-xr-x   2 owner group  4096 Nov  5 13:46 nested",
+                List,
+                Some(("nested", true)),
+            ),
+            (
+                "lrwxrwxrwx   1 owner group     9 Nov  5 13:46 latest -> a.bin",
+                List,
+                Some(("latest", false)),
+            ),
+            ("total 12", List, None),
+            (
+                "drwxr-xr-x   2 owner group  4096 Nov  5 13:46 .",
+                List,
+                None,
+            ),
+            (
+                "11-05-25  01:46PM       <DIR>          Reports",
+                List,
+                Some(("Reports", true)),
+            ),
+            (
+                "11-05-25  01:46PM                 2048 data;v2.csv",
+                List,
+                Some(("data;v2.csv", false)),
+            ),
+            (
+                "type=file;size=5;modify=20260101000000; a;b c.bin",
+                Mlsd,
+                Some(("a;b c.bin", false)),
+            ),
+            (
+                "type=dir;modify=20260101000000; sub",
+                Mlsd,
+                Some(("sub", true)),
+            ),
+            ("type=cdir;modify=20260101000000; /pub", Mlsd, None),
+            ("type=pdir;modify=20260101000000; /", Mlsd, None),
+            (
+                "Type=OS.unix=slink:/x;size=1; link",
+                Mlsd,
+                Some(("link", false)),
+            ),
+        ];
+        for (line, format, expected) in cases {
+            let parsed = parse_listing_line(line, format);
+            let expected = expected.map(|(name, is_directory)| ListedEntry {
+                name: name.to_string(),
+                is_directory,
+            });
+            assert_eq!(parsed, expected, "{line:?}");
+        }
+    }
+
+    /// FUN-52: the candidate URL encodes the name and parses back to it.
+    #[test]
+    fn fun52_candidate_urls_round_trip_to_the_listed_name() {
+        let directory = FtpTarget::parse_directory("ftp://files.example/pub/").expect("dir");
+        let entries = ftp_directory_entries(
+            &directory,
+            vec![
+                "-rw-r--r--   1 owner group  1024 Nov  5  2025 a;b #1 %.txt".to_string(),
+                "drwxr-xr-x   2 owner group  4096 Nov  5 13:46 nested".to_string(),
+            ],
+            ListingFormat::List,
+        );
+        assert_eq!(entries.len(), 2);
+        let url = entries[0].probable_file_url.as_deref().expect("file URL");
+        assert_eq!(url, "ftp://files.example/pub/a%3Bb%20%231%20%25.txt");
+        let target = FtpTarget::parse(url).expect("candidate parses");
+        assert_eq!(target.path, "/pub/a;b #1 %.txt");
+        assert_eq!(entries[1].probable_file_url, None);
+    }
+
     #[test]
     fn ftp_connect_error_mentions_ftps_mode() {
         let error = suppaftp::FtpError::ConnectionError(io::Error::new(
@@ -1429,12 +1530,18 @@ fn planned_ftp_split(segment: &SegmentProgress) -> Option<FtpSplit> {
 /// download paths converge within this budget (or earlier when cancelled).
 const FTP_CONNECT_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// ARC-76: bound on one control exchange after login (TYPE, SIZE, MDTM, REST,
+/// RETR up to its preliminary reply, transfer completion, ABOR, QUIT, CWD,
+/// PWD, MLSD, LIST). The connect budget above only covered dial and login.
+const FTP_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 async fn connect_session(
     target: &FtpTarget,
     proxy_config: &ResolvedProxyConfig,
     network_policy: &crate::download::network_policy::NetworkPolicy,
     cancel_token: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<FtpSession, String> {
+    crate::proxy::ensure_socket_proxy_supported(proxy_config, "ftp_proxy_unsupported", "FTP")?;
     // SEC-12: FTP control connections bypass reqwest, so the client-level SSRF
     // layers never see them. Run the full authority pre-flight (literal check
     // + DNS resolution) before any socket is opened.
@@ -1459,9 +1566,9 @@ async fn connect_session(
             crate::download::network_policy::blocked("DNS returned no usable addresses")
         })?;
     let dial = async {
-        let result = match target.mode {
+        let control = match target.mode {
             FtpSecurityMode::Plain => {
-                let mut session = if proxy_config.is_custom_socks5() {
+                let session = if proxy_config.is_custom_socks5() {
                     let stream = socks5_control_stream(proxy_config, addr).await?;
                     AsyncFtpStream::connect_with_stream(stream)
                         .await
@@ -1471,17 +1578,7 @@ async fn connect_session(
                         .await
                         .map_err(|error| ftp_connect_error(target.mode, error))?
                 };
-                session = apply_passive_proxy(
-                    session,
-                    proxy_config,
-                    authority.clone(),
-                    network_policy.clone(),
-                );
-                session
-                    .login(&target.username, &target.password)
-                    .await
-                    .map_err(|error| ftp_auth_error(target.mode, error))?;
-                Ok(FtpSession::Plain(session))
+                FtpControl::Plain(session)
             }
             FtpSecurityMode::ExplicitTls => {
                 let connector = rustls_connector();
@@ -1495,21 +1592,11 @@ async fn connect_session(
                         .await
                         .map_err(|error| ftp_connect_error(target.mode, error))?
                 };
-                let mut session = session
+                let session = session
                     .into_secure(connector, &target.host)
                     .await
                     .map_err(|error| ftp_connect_error(target.mode, error))?;
-                session = apply_passive_proxy(
-                    session,
-                    proxy_config,
-                    authority.clone(),
-                    network_policy.clone(),
-                );
-                session
-                    .login(&target.username, &target.password)
-                    .await
-                    .map_err(|error| ftp_auth_error(target.mode, error))?;
-                Ok(FtpSession::Secure(session))
+                FtpControl::Secure(session)
             }
             FtpSecurityMode::ImplicitTls => {
                 if proxy_config.is_custom_socks5() {
@@ -1520,31 +1607,74 @@ async fn connect_session(
                 ));
                 }
                 let connector = rustls_connector();
-                let mut session =
+                let session =
                     AsyncRustlsFtpStream::connect_secure_implicit(addr, connector, &target.host)
                         .await
                         .map_err(|error| ftp_connect_error(target.mode, error))?;
-                session
-                    .login(&target.username, &target.password)
-                    .await
-                    .map_err(|error| ftp_auth_error(target.mode, error))?;
-                Ok(FtpSession::Secure(session))
+                FtpControl::Secure(session)
             }
         };
-        result
+        // SEC-17: every mode, implicit FTPS included, opens its data
+        // connections through the same builder, which checks the PASV address
+        // against the task policy. The implicit branch used to skip it, so a
+        // server could point the data connection at any internal address.
+        let mut control =
+            control.with_passive_connections(proxy_config, authority.clone(), network_policy);
+        control
+            .login(&target.username, &target.password)
+            .await
+            .map_err(|error| ftp_auth_error(target.mode, error))?;
+        Ok(FtpSession {
+            control,
+            cancel_token: cancel_token.cloned(),
+        })
     };
     // ARC-26: race the dial against the budget and the cancellation token.
+    let budget = super::remote_control_timeout(FTP_CONNECT_BUDGET);
     match cancel_token {
         Some(token) => {
             tokio::select! {
-                outcome = tokio::time::timeout(FTP_CONNECT_BUDGET, dial) => outcome
+                outcome = tokio::time::timeout(budget, dial) => outcome
                     .unwrap_or_else(|_| Err(ftp_connect_timeout_error(target.mode))),
                 _ = token.cancelled() => Err("Download canceled.".to_string()),
             }
         }
-        None => tokio::time::timeout(FTP_CONNECT_BUDGET, dial)
+        None => tokio::time::timeout(budget, dial)
             .await
             .unwrap_or_else(|_| Err(ftp_connect_timeout_error(target.mode))),
+    }
+}
+
+/// ARC-76: run one FTP control exchange under the command timeout, and give up
+/// at once when the task is paused or cancelled. Dropping the exchange drops
+/// any data stream it owns; the control connection is closed with the session.
+async fn bounded_command<T>(
+    cancel_token: Option<&tokio_util::sync::CancellationToken>,
+    command: &'static str,
+    exchange: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let timeout = super::remote_control_timeout(FTP_COMMAND_TIMEOUT);
+    let bounded = async {
+        tokio::time::timeout(timeout, exchange)
+            .await
+            .unwrap_or_else(|_| {
+                Err(engine_error(
+                    "ftp_command_timeout",
+                    format!(
+                        "The FTP server did not answer {command} within {} seconds.",
+                        timeout.as_secs()
+                    ),
+                    true,
+                ))
+            })
+    };
+    match cancel_token {
+        Some(token) => tokio::select! {
+            biased;
+            _ = token.cancelled() => Err("Download canceled.".to_string()),
+            outcome = bounded => outcome,
+        },
+        None => bounded.await,
     }
 }
 
@@ -1671,139 +1801,255 @@ fn ftp_auth_error(mode: FtpSecurityMode, error: suppaftp::FtpError) -> String {
 
 fn rustls_connector() -> AsyncRustlsConnector {
     use rustls_platform_verifier::ConfigVerifierExt;
+    #[cfg(any(test, debug_assertions))]
+    if let Some(config) = test_ftps_client_config() {
+        return AsyncRustlsConnector::from(suppaftp::tokio_rustls::TlsConnector::from(config));
+    }
     let config = ClientConfig::with_platform_verifier()
         .expect("platform certificate verifier must initialize");
     AsyncRustlsConnector::from(suppaftp::tokio_rustls::TlsConnector::from(Arc::new(config)))
 }
 
+#[cfg(any(test, debug_assertions))]
+static TEST_FTPS_ROOT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+
+/// Test-only: trust one extra root certificate (DER) for FTPS, so an
+/// in-process FTPS fixture can complete a real TLS handshake. When it is
+/// installed it replaces the platform verifier for the whole process, so only
+/// a dedicated test binary may install it. Compile-gated like
+/// `install_test_intranet_bypass`; release binaries always use the platform
+/// verifier.
+#[cfg(any(test, debug_assertions))]
+#[doc(hidden)]
+pub fn install_test_ftps_root(certificate_der: Vec<u8>) {
+    let _ = TEST_FTPS_ROOT.set(certificate_der);
+}
+
+#[cfg(any(test, debug_assertions))]
+fn test_ftps_client_config() -> Option<Arc<ClientConfig>> {
+    let der = TEST_FTPS_ROOT.get()?;
+    let mut roots = suppaftp::tokio_rustls::rustls::RootCertStore::empty();
+    roots
+        .add(der.clone().into())
+        .expect("test FTPS root must be a valid certificate");
+    let provider = Arc::new(suppaftp::tokio_rustls::rustls::crypto::ring::default_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("test FTPS protocol versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Some(Arc::new(config))
+}
+
+impl FtpControl {
+    fn with_passive_connections(
+        self,
+        proxy_config: &ResolvedProxyConfig,
+        authority: reqwest::Url,
+        network_policy: &crate::download::network_policy::NetworkPolicy,
+    ) -> Self {
+        match self {
+            Self::Plain(session) => Self::Plain(apply_passive_proxy(
+                session,
+                proxy_config,
+                authority,
+                network_policy.clone(),
+            )),
+            Self::Secure(session) => Self::Secure(apply_passive_proxy(
+                session,
+                proxy_config,
+                authority,
+                network_policy.clone(),
+            )),
+        }
+    }
+
+    async fn login(&mut self, username: &str, password: &str) -> FtpResult<()> {
+        match self {
+            Self::Plain(session) => session.login(username, password).await,
+            Self::Secure(session) => session.login(username, password).await,
+        }
+    }
+}
+
 impl FtpSession {
     async fn transfer_type(&mut self, file_type: FileType) -> Result<(), String> {
-        match self {
-            Self::Plain(session) => session.transfer_type(file_type).await,
-            Self::Secure(session) => session.transfer_type(file_type).await,
-        }
-        .map_err(|e| format!("FTP transfer mode failed: {e}"))
+        let cancel = self.cancel_token.clone();
+        bounded_command(cancel.as_ref(), "TYPE", async {
+            match &mut self.control {
+                FtpControl::Plain(session) => session.transfer_type(file_type).await,
+                FtpControl::Secure(session) => session.transfer_type(file_type).await,
+            }
+            .map_err(|e| format!("FTP transfer mode failed: {e}"))
+        })
+        .await
     }
 
     fn set_mode(&mut self, mode: Mode) {
-        match self {
-            Self::Plain(session) => session.set_mode(mode),
-            Self::Secure(session) => session.set_mode(mode),
+        match &mut self.control {
+            FtpControl::Plain(session) => session.set_mode(mode),
+            FtpControl::Secure(session) => session.set_mode(mode),
         }
     }
 
     async fn size(&mut self, path: &str) -> Result<usize, String> {
-        match self {
-            Self::Plain(session) => session.size(path).await,
-            Self::Secure(session) => session.size(path).await,
-        }
-        .map_err(|e| format!("FTP SIZE failed: {e}"))
+        let cancel = self.cancel_token.clone();
+        bounded_command(cancel.as_ref(), "SIZE", async {
+            match &mut self.control {
+                FtpControl::Plain(session) => session.size(path).await,
+                FtpControl::Secure(session) => session.size(path).await,
+            }
+            .map_err(|e| format!("FTP SIZE failed: {e}"))
+        })
+        .await
     }
 
     async fn mdtm(&mut self, path: &str) -> Result<NaiveDateTime, String> {
-        match self {
-            Self::Plain(session) => session.mdtm(path).await,
-            Self::Secure(session) => session.mdtm(path).await,
-        }
-        .map_err(|e| format!("FTP MDTM failed: {e}"))
+        let cancel = self.cancel_token.clone();
+        bounded_command(cancel.as_ref(), "MDTM", async {
+            match &mut self.control {
+                FtpControl::Plain(session) => session.mdtm(path).await,
+                FtpControl::Secure(session) => session.mdtm(path).await,
+            }
+            .map_err(|e| format!("FTP MDTM failed: {e}"))
+        })
+        .await
     }
 
     async fn cwd(&mut self, path: &str) -> Result<(), String> {
-        match self {
-            Self::Plain(session) => session.cwd(path).await,
-            Self::Secure(session) => session.cwd(path).await,
-        }
-        .map_err(|e| format!("FTP CWD failed: {e}"))
+        let cancel = self.cancel_token.clone();
+        bounded_command(cancel.as_ref(), "CWD", async {
+            match &mut self.control {
+                FtpControl::Plain(session) => session.cwd(path).await,
+                FtpControl::Secure(session) => session.cwd(path).await,
+            }
+            .map_err(|e| format!("FTP CWD failed: {e}"))
+        })
+        .await
     }
 
     async fn pwd(&mut self) -> Result<String, String> {
-        match self {
-            Self::Plain(session) => session.pwd().await,
-            Self::Secure(session) => session.pwd().await,
-        }
-        .map_err(|e| format!("FTP PWD failed: {e}"))
+        let cancel = self.cancel_token.clone();
+        bounded_command(cancel.as_ref(), "PWD", async {
+            match &mut self.control {
+                FtpControl::Plain(session) => session.pwd().await,
+                FtpControl::Secure(session) => session.pwd().await,
+            }
+            .map_err(|e| format!("FTP PWD failed: {e}"))
+        })
+        .await
     }
 
     async fn list(&mut self, path: Option<&str>) -> Result<Vec<String>, String> {
-        match self {
-            Self::Plain(session) => session.list(path).await,
-            Self::Secure(session) => session.list(path).await,
-        }
-        .map_err(|e| format!("FTP LIST failed: {e}"))
+        let cancel = self.cancel_token.clone();
+        bounded_command(cancel.as_ref(), "LIST", async {
+            match &mut self.control {
+                FtpControl::Plain(session) => session.list(path).await,
+                FtpControl::Secure(session) => session.list(path).await,
+            }
+            .map_err(|e| format!("FTP LIST failed: {e}"))
+        })
+        .await
     }
 
     async fn mlsd(&mut self, path: Option<&str>) -> Result<Vec<String>, String> {
-        match self {
-            Self::Plain(session) => session.mlsd(path).await,
-            Self::Secure(session) => session.mlsd(path).await,
-        }
-        .map_err(|e| format!("FTP MLSD failed: {e}"))
+        let cancel = self.cancel_token.clone();
+        bounded_command(cancel.as_ref(), "MLSD", async {
+            match &mut self.control {
+                FtpControl::Plain(session) => session.mlsd(path).await,
+                FtpControl::Secure(session) => session.mlsd(path).await,
+            }
+            .map_err(|e| format!("FTP MLSD failed: {e}"))
+        })
+        .await
     }
 
     async fn resume_transfer(&mut self, offset: usize) -> Result<(), String> {
-        match self {
-            Self::Plain(session) => session.resume_transfer(offset).await,
-            Self::Secure(session) => session.resume_transfer(offset).await,
-        }
-        .map_err(|e| format!("FTP REST failed: {e}"))
+        let cancel = self.cancel_token.clone();
+        bounded_command(cancel.as_ref(), "REST", async {
+            match &mut self.control {
+                FtpControl::Plain(session) => session.resume_transfer(offset).await,
+                FtpControl::Secure(session) => session.resume_transfer(offset).await,
+            }
+            .map_err(|e| format!("FTP REST failed: {e}"))
+        })
+        .await
     }
 
     async fn retr_as_stream(&mut self, path: &str) -> Result<SessionDataStream, String> {
-        match self {
-            Self::Plain(session) => session
-                .retr_as_stream(path)
-                .await
-                .map(SessionDataStream::Plain),
-            Self::Secure(session) => session
-                .retr_as_stream(path)
-                .await
-                .map(SessionDataStream::Secure),
-        }
-        .map_err(|e| {
-            let message = e.to_string();
-            // C4: surface permission/path denials as a stable code for recovery UI.
-            if message.contains("550") {
-                engine_error(
-                    "ftp_permission_denied",
-                    format!("FTP RETR failed: {message}"),
-                    true,
-                )
-            } else {
-                format!("FTP RETR failed: {message}")
+        let cancel = self.cancel_token.clone();
+        bounded_command(cancel.as_ref(), "RETR", async {
+            match &mut self.control {
+                FtpControl::Plain(session) => session
+                    .retr_as_stream(path)
+                    .await
+                    .map(SessionDataStream::Plain),
+                FtpControl::Secure(session) => session
+                    .retr_as_stream(path)
+                    .await
+                    .map(SessionDataStream::Secure),
             }
+            .map_err(|e| {
+                let message = e.to_string();
+                // C4: surface permission/path denials as a stable code for recovery UI.
+                if message.contains("550") {
+                    engine_error(
+                        "ftp_permission_denied",
+                        format!("FTP RETR failed: {message}"),
+                        true,
+                    )
+                } else {
+                    format!("FTP RETR failed: {message}")
+                }
+            })
         })
+        .await
     }
 
     async fn finalize_retr_stream(&mut self, stream: SessionDataStream) -> Result<(), String> {
-        match (self, stream) {
-            (Self::Plain(session), SessionDataStream::Plain(stream)) => {
-                session.finalize_retr_stream(stream).await
+        let cancel = self.cancel_token.clone();
+        bounded_command(cancel.as_ref(), "the transfer completion reply", async {
+            match (&mut self.control, stream) {
+                (FtpControl::Plain(session), SessionDataStream::Plain(stream)) => {
+                    session.finalize_retr_stream(stream).await
+                }
+                (FtpControl::Secure(session), SessionDataStream::Secure(stream)) => {
+                    session.finalize_retr_stream(stream).await
+                }
+                _ => return Err("FTP stream type mismatch.".to_string()),
             }
-            (Self::Secure(session), SessionDataStream::Secure(stream)) => {
-                session.finalize_retr_stream(stream).await
-            }
-            _ => return Err("FTP stream type mismatch.".to_string()),
-        }
-        .map_err(|e| format!("FTP transfer finalization failed: {e}"))
+            .map_err(|e| format!("FTP transfer finalization failed: {e}"))
+        })
+        .await
     }
 
     async fn abort(&mut self, stream: SessionDataStream) -> Result<(), String> {
-        match (self, stream) {
-            (Self::Plain(session), SessionDataStream::Plain(stream)) => session.abort(stream).await,
-            (Self::Secure(session), SessionDataStream::Secure(stream)) => {
-                session.abort(stream).await
+        let cancel = self.cancel_token.clone();
+        bounded_command(cancel.as_ref(), "ABOR", async {
+            match (&mut self.control, stream) {
+                (FtpControl::Plain(session), SessionDataStream::Plain(stream)) => {
+                    session.abort(stream).await
+                }
+                (FtpControl::Secure(session), SessionDataStream::Secure(stream)) => {
+                    session.abort(stream).await
+                }
+                _ => return Err("FTP stream type mismatch.".to_string()),
             }
-            _ => return Err("FTP stream type mismatch.".to_string()),
-        }
-        .map_err(|e| format!("FTP transfer abort failed: {e}"))
+            .map_err(|e| format!("FTP transfer abort failed: {e}"))
+        })
+        .await
     }
 
     async fn quit(&mut self) -> Result<(), String> {
-        match self {
-            Self::Plain(session) => session.quit().await,
-            Self::Secure(session) => session.quit().await,
-        }
-        .map_err(|e| format!("FTP quit failed: {e}"))
+        let cancel = self.cancel_token.clone();
+        bounded_command(cancel.as_ref(), "QUIT", async {
+            match &mut self.control {
+                FtpControl::Plain(session) => session.quit().await,
+                FtpControl::Secure(session) => session.quit().await,
+            }
+            .map_err(|e| format!("FTP quit failed: {e}"))
+        })
+        .await
     }
 }
 
@@ -1943,20 +2189,28 @@ impl FtpTarget {
     }
 }
 
-fn ftp_directory_entries(target: &FtpTarget, raw_entries: Vec<String>) -> Vec<FtpDirectoryEntry> {
+/// Which command produced a directory listing: MLSD lines are machine facts,
+/// LIST lines are whatever the server's `ls` prints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListingFormat {
+    Mlsd,
+    List,
+}
+
+fn ftp_directory_entries(
+    target: &FtpTarget,
+    raw_entries: Vec<String>,
+    format: ListingFormat,
+) -> Vec<FtpDirectoryEntry> {
     raw_entries
         .into_iter()
         .take(200)
         .filter_map(|raw| {
-            let name = ftp_entry_name(&raw)?;
-            let probable_file_url = (!looks_like_directory_listing(&raw)).then(|| {
-                let mut base = target.sanitized_uri.trim_end_matches('/').to_string();
-                base.push('/');
-                base.push_str(&name);
-                base
-            });
+            let entry = parse_listing_line(&raw, format)?;
+            let probable_file_url =
+                (!entry.is_directory).then(|| ftp_child_url(target, &entry.name));
             Some(FtpDirectoryEntry {
-                name,
+                name: entry.name,
                 raw,
                 probable_file_url,
             })
@@ -1964,32 +2218,76 @@ fn ftp_directory_entries(target: &FtpTarget, raw_entries: Vec<String>) -> Vec<Ft
         .collect()
 }
 
-fn ftp_entry_name(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Some(name) = trimmed
-        .split(';')
-        .next_back()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        if !name.contains('=') {
-            return Some(name.to_string());
-        }
-    }
-    trimmed
-        .split_whitespace()
-        .last()
-        .map(str::trim)
-        .filter(|value| !value.is_empty() && *value != "." && *value != "..")
-        .map(str::to_string)
+#[derive(Debug, PartialEq, Eq)]
+struct ListedEntry {
+    name: String,
+    is_directory: bool,
 }
 
-fn looks_like_directory_listing(raw: &str) -> bool {
-    let lower = raw.to_ascii_lowercase();
-    lower.starts_with('d') || lower.contains("type=dir") || lower.contains("type=cdir")
+/// FUN-52: take the name out of a listing line by its structure. The old
+/// parser split on `;` and kept the last piece, which for a LIST line (no `;`)
+/// is the whole line, so every entry on a server without MLSD became
+/// `-rw-r--r-- 1 user group 5 Jan 01 00:00 a.bin` and its URL was unusable.
+/// Lines that do not parse (the `total 12` header, unknown formats) and the
+/// `.`/`..`/current-directory entries are left out.
+fn parse_listing_line(raw: &str, format: ListingFormat) -> Option<ListedEntry> {
+    let line = raw.trim_end_matches(['\r', '\n']);
+    let entry = match format {
+        ListingFormat::Mlsd => parse_mlsd_line(line)?,
+        ListingFormat::List => {
+            let file = suppaftp::list::ListParser::parse_posix(line)
+                .or_else(|_| suppaftp::list::ListParser::parse_dos(line))
+                .ok()?;
+            ListedEntry {
+                name: file.name().to_string(),
+                is_directory: file.is_directory(),
+            }
+        }
+    };
+    let usable = !entry.name.is_empty()
+        && entry.name != "."
+        && entry.name != ".."
+        && !entry.name.contains('/');
+    usable.then_some(entry)
+}
+
+/// RFC 3659: `fact=value;fact=value; name`. The facts end at the first space
+/// and the name is everything after it, so names may contain `;` and spaces.
+/// suppaftp's own MLSD parser keeps only the text after the last `;` and
+/// rejects unknown `type` values, so it is not used here.
+fn parse_mlsd_line(line: &str) -> Option<ListedEntry> {
+    let (facts, name) = line.split_once(' ')?;
+    if !facts.contains('=') {
+        return None;
+    }
+    let mut is_directory = false;
+    for fact in facts.split(';') {
+        let Some((key, value)) = fact.split_once('=') else {
+            continue;
+        };
+        if key.eq_ignore_ascii_case("type") {
+            let value = value.to_ascii_lowercase();
+            if value == "cdir" || value == "pdir" {
+                // The listed directory itself and its parent.
+                return None;
+            }
+            is_directory = value == "dir";
+        }
+    }
+    Some(ListedEntry {
+        name: name.to_string(),
+        is_directory,
+    })
+}
+
+/// FUN-52: the candidate URL percent-encodes the name, so names with spaces,
+/// `#`, `?` or `%` stay one path segment and round-trip through
+/// `FtpTarget::parse`.
+fn ftp_child_url(target: &FtpTarget, name: &str) -> String {
+    let mut url = target.sanitized_uri.trim_end_matches('/').to_string();
+    url.push('/');
+    url.push_str(&super::sftp::percent_encode_segment(name));
+    url
 }
 
 fn percent_decode_path(value: &str) -> String {

@@ -20,7 +20,8 @@ use tauri_app_lib::{
         network_policy::{NetworkPolicy, NetworkTargetGrant, TaskSource},
         probe_ftp_directory_url_cancellable_with_policy,
         probe_sftp_directory_url_cancellable_with_policy,
-        probe_webdav_directory_url_cancellable_with_policy,
+        probe_webdav_directory_url_cancellable_with_policy, DownloadEngine, FtpEngine,
+        ProbeRequest, SftpEngine,
     },
     models::TaskProxyMode,
     proxy::{AppProxyMode, ResolvedProxyConfig},
@@ -237,6 +238,7 @@ async fn fun30_ftp_and_sftp_credentials_survive_creation_and_batch_reprobe() {
         required_user: Some("ftpuser".into()),
         required_pass: Some("ftppass".into()),
         files: vec!["a.bin".into()],
+        size_requests: Arc::default(),
     });
     exercise_authenticated_creation(
         &state,
@@ -441,6 +443,9 @@ struct FtpDirConfig {
     required_user: Option<String>,
     required_pass: Option<String>,
     files: Vec<String>,
+    /// FUN-52: every SIZE path the server received, so a test can check the
+    /// path a candidate URL actually requests.
+    size_requests: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 struct FtpDirServer {
@@ -516,6 +521,11 @@ fn handle_ftp_dir_session(mut stream: TcpStream, config: FtpDirConfig) {
                 let _ = writeln!(stream, "530 Login incorrect");
             }
         } else if upper.starts_with("SIZE ") {
+            config
+                .size_requests
+                .lock()
+                .expect("size requests")
+                .push(trimmed[5..].to_string());
             let _ = writeln!(stream, "213 12");
         } else if upper.starts_with("MDTM ") {
             let _ = writeln!(stream, "213 20260921000000");
@@ -567,6 +577,7 @@ async fn fun04_ftp_directory_probe_uses_draft_password() {
         required_user: Some("ftpuser".into()),
         required_pass: Some("ftppass".into()),
         files: vec!["a.bin".into(), "b.bin".into()],
+        size_requests: Arc::default(),
     });
     let url = server.url();
     let credentials = db::TaskCredentials {
@@ -820,6 +831,7 @@ async fn fun04_ftp_directory_probe_uses_socks5_proxy() {
         required_user: None,
         required_pass: None,
         files: vec!["proxied.bin".into()],
+        size_requests: Arc::default(),
     });
     let origin_addr = server.addr;
     let origin_port = origin_addr.port();
@@ -1046,4 +1058,153 @@ async fn arc55_webdav_probe_error_not_masked_by_budget() {
         error.contains("PROPFIND failed") || error.contains("webdav"),
         "expected a real connect error, got: {error}"
     );
+}
+
+fn candidate_probe_request(
+    uri: &str,
+    pool: Option<sqlx::SqlitePool>,
+    credentials: Option<db::TaskCredentials>,
+) -> ProbeRequest {
+    ProbeRequest {
+        uri: uri.to_string(),
+        source: None,
+        request_headers: Vec::new(),
+        pool,
+        task_id: None,
+        credentials,
+        proxy_config: None,
+        app: None,
+        request_id: None,
+        cancel_token: None,
+        network_policy: authorized_loopback_policy(uri),
+    }
+}
+
+/// FUN-52: a server without MLSD answers LIST. The old parser returned the
+/// whole `-rw-r--r-- …` line as the name and pasted it, unencoded, into the
+/// candidate URL. Names now come out exact and the candidate requests the
+/// listed file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fun52_list_fallback_yields_exact_names_and_usable_urls() {
+    let size_requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let server = FtpDirServer::start(FtpDirConfig {
+        required_user: None,
+        required_pass: None,
+        files: vec!["a.bin".into(), "release notes #1.txt".into()],
+        size_requests: Arc::clone(&size_requests),
+    });
+    let url = server.url();
+    let probe = probe_ftp_directory_url_cancellable_with_policy(
+        &url,
+        ResolvedProxyConfig::default(),
+        None,
+        &authorized_loopback_policy(&url),
+        None,
+    )
+    .await
+    .expect("ftp directory probe");
+    assert!(
+        probe
+            .diagnostics
+            .iter()
+            .any(|line| line.starts_with("LIST returned")),
+        "the LIST fallback must run: {:?}",
+        probe.diagnostics
+    );
+    let names: Vec<&str> = probe
+        .entries
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(names, ["a.bin", "release notes #1.txt"]);
+
+    let candidate = probe.entries[1]
+        .probable_file_url
+        .clone()
+        .expect("a file gets a candidate URL");
+    let output = FtpEngine::new(ResolvedProxyConfig::shared_default())
+        .probe(candidate_probe_request(&candidate, None, None))
+        .await
+        .expect("the candidate URL probes as a file");
+    assert_eq!(output.display_name, "release notes #1.txt");
+    assert!(
+        size_requests
+            .lock()
+            .expect("size requests")
+            .iter()
+            .any(|path| path == "/pub/release notes #1.txt"),
+        "the candidate must request the listed path: {:?}",
+        size_requests.lock().expect("size requests")
+    );
+}
+
+/// SEC-18: with password authentication the candidates used to be
+/// `sftp://user:password@host/…`, shown in the address field. They now hold
+/// the user name only, and the file still authenticates with the separate
+/// credentials, as the create dialog passes them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sec18_sftp_password_candidates_never_carry_the_password() {
+    common::install_test_secret_key();
+    let mut files = HashMap::new();
+    files.insert("/pub/report.bin".into(), b"sec18-payload".to_vec());
+    let server = common::sftp_server::start_sftp_server(common::sftp_server::SftpServerConfig {
+        files,
+        required_credentials: Some(("sftpuser".into(), "sec18-password".into())),
+        ..Default::default()
+    })
+    .await;
+    let (_db, pool) = common::test_pool("sec18-sftp-dir").await;
+    let now = chrono::Utc::now().to_rfc3339();
+    sqlx::query(
+        r#"
+        INSERT INTO sftp_known_hosts (host, port, algorithm, fingerprint_sha256, first_seen_at, last_seen_at)
+        VALUES (?, ?, 'ssh-ed25519', ?, ?, ?)
+        "#,
+    )
+    .bind(server.addr.ip().to_string().to_ascii_lowercase())
+    .bind(i64::from(server.addr.port()))
+    .bind(&server.host_key_fingerprint)
+    .bind(&now)
+    .bind(&now)
+    .execute(&pool)
+    .await
+    .expect("seed known host");
+
+    let url = format!("sftp://{}:{}/pub/", server.addr.ip(), server.addr.port());
+    let credentials = db::TaskCredentials {
+        username: "sftpuser".into(),
+        password: "sec18-password".into(),
+        private_key_data: None,
+        private_key_passphrase: None,
+    };
+    let probe = probe_sftp_directory_url_cancellable_with_policy(
+        &pool,
+        &url,
+        ResolvedProxyConfig::default(),
+        Some(&credentials),
+        &authorized_loopback_policy(&url),
+        None,
+    )
+    .await
+    .expect("sftp directory probe with a password");
+    let candidate = probe
+        .entries
+        .iter()
+        .find(|entry| entry.name == "report.bin")
+        .and_then(|entry| entry.probable_file_url.clone())
+        .expect("candidate for report.bin");
+    assert!(
+        !candidate.contains("sec18-password") && candidate.starts_with("sftp://sftpuser@"),
+        "candidates carry the user name only: {candidate}"
+    );
+
+    let output = SftpEngine::new(ResolvedProxyConfig::shared_default())
+        .probe(candidate_probe_request(
+            &candidate,
+            Some(pool.clone()),
+            Some(credentials),
+        ))
+        .await
+        .expect("the candidate authenticates with the separate credentials");
+    assert_eq!(output.total_size, b"sec18-payload".len() as i64);
 }

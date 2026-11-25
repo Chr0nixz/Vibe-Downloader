@@ -168,9 +168,32 @@ pub async fn query_disk_space(path: String) -> Result<DiskSpaceInfo, String> {
     })
 }
 
+/// Re-checks, at execution time, that the batch a completion action was
+/// emitted for is still finished.
+///
+/// ARC-69: the completion dialog counts down before shutdown, sleep and
+/// hibernate. A download that started or resumed from an automatic retry
+/// during the countdown must not be cut off by an irreversible system action.
+async fn ensure_completion_action_still_due(state: &AppState) -> Result<(), String> {
+    if crate::scheduler::should_emit_completion_action(&state.downloads, &state.pool).await {
+        return Ok(());
+    }
+    Err(crate::models::AppErrorPayload::new(
+        "completion_action_superseded",
+        "Downloads are active again, so the completion action was canceled.",
+        false,
+        Vec::new(),
+    )
+    .command_error())
+}
+
 #[tauri::command]
 #[specta::specta]
-pub async fn request_system_shutdown(app: AppHandle) -> Result<(), String> {
+pub async fn request_system_shutdown(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    ensure_completion_action_still_due(state.inner()).await?;
     crate::prepare_app_relaunch(&app).await?;
     let result = platform::shutdown_now();
     if result.is_err() {
@@ -181,7 +204,11 @@ pub async fn request_system_shutdown(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 #[specta::specta]
-pub async fn request_system_sleep(app: AppHandle) -> Result<(), String> {
+pub async fn request_system_sleep(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    ensure_completion_action_still_due(state.inner()).await?;
     crate::prepare_app_relaunch(&app).await?;
     let result = platform::sleep_now();
     crate::cancel_prepared_app_relaunch(&app).await?;
@@ -190,7 +217,11 @@ pub async fn request_system_sleep(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 #[specta::specta]
-pub async fn request_system_hibernate(app: AppHandle) -> Result<(), String> {
+pub async fn request_system_hibernate(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    ensure_completion_action_still_due(state.inner()).await?;
     crate::prepare_app_relaunch(&app).await?;
     let result = platform::hibernate_now();
     crate::cancel_prepared_app_relaunch(&app).await?;

@@ -1,0 +1,13 @@
+{
+  "sharedFiles": [
+    "logger.js",
+    "capture-policy.js",
+    "bridge-auth.js",
+    "popup.html",
+    "popup.js",
+    "popup.css",
+    "options.html",
+    "options.js",
+    "options.css"
+  ]
+}

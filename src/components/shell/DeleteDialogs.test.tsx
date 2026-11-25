@@ -1,7 +1,9 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { axe } from "jest-axe";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
+import type { AppSettings } from "@/generated/bindings";
+import { useSettingsStore } from "@/stores/settings-store";
 import type { Task } from "@/types/task";
 import { BulkDeleteDialog } from "./BulkDeleteDialog";
 import { DeleteTaskDialog } from "./DeleteTaskDialog";
@@ -65,6 +67,57 @@ function makeTask(id: string, fileName = `超长文件名-${"数据".repeat(30)}
 }
 
 describe("delete confirmation dialogs", () => {
+  afterEach(() => {
+    useSettingsStore.setState({ settings: null });
+  });
+
+  function setDeleteToTrash(deleteToTrash: boolean) {
+    useSettingsStore.setState({ settings: { deleteToTrash } as AppSettings });
+  }
+
+  it("says a finished file goes to the trash when that setting is on", () => {
+    setDeleteToTrash(true);
+    const task = { ...makeTask("task-1", "demo.zip"), status: "completed" as const, downloadedBytes: 2048 };
+    render(<DeleteTaskDialog task={task} open onOpenChange={vi.fn()} onDelete={vi.fn()} />);
+
+    expect(screen.getByText(/^deleteDialog\.filesMessageTrash demo\.zip/)).toBeInTheDocument();
+  });
+
+  it("says a finished file is deleted permanently when the setting is off", () => {
+    setDeleteToTrash(false);
+    const task = { ...makeTask("task-1", "demo.zip"), status: "completed" as const, downloadedBytes: 2048 };
+    render(<DeleteTaskDialog task={task} open onOpenChange={vi.fn()} onDelete={vi.fn()} />);
+
+    expect(screen.getByText(/^deleteDialog\.filesMessageWithName demo\.zip/)).toBeInTheDocument();
+  });
+
+  it("says unfinished bytes are deleted permanently whatever the setting", () => {
+    setDeleteToTrash(true);
+    const task = { ...makeTask("task-1", "demo.zip"), status: "paused" as const, downloadedBytes: 2048 };
+    render(<DeleteTaskDialog task={task} open onOpenChange={vi.fn()} onDelete={vi.fn()} />);
+
+    expect(screen.getByText(/^deleteDialog\.filesMessagePartial demo\.zip/)).toBeInTheDocument();
+  });
+
+  it("states finished and unfinished bytes separately for a bulk delete", () => {
+    setDeleteToTrash(true);
+    const tasks = [
+      { ...makeTask("task-1", "done.zip"), status: "completed" as const, downloadedBytes: 2048 },
+      { ...makeTask("task-2", "part.zip"), status: "paused" as const, downloadedBytes: 1024 },
+    ];
+    render(<BulkDeleteDialog tasks={tasks} open onOpenChange={vi.fn()} onDelete={vi.fn()} />);
+
+    expect(screen.getByText(/^deleteDialog\.bulkFinishedTrash/)).toBeInTheDocument();
+    expect(screen.getByText(/^deleteDialog\.bulkPartialPermanent/)).toBeInTheDocument();
+  });
+
+  it("omits the byte lines when nothing has been downloaded", () => {
+    render(<BulkDeleteDialog tasks={[makeTask("task-1", "new.zip")]} open onOpenChange={vi.fn()} onDelete={vi.fn()} />);
+
+    expect(screen.queryByText(/^deleteDialog\.bulkFinished/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/^deleteDialog\.bulkPartial/)).not.toBeInTheDocument();
+  });
+
   it("keeps a long filename accessible and supports cancel and confirm", async () => {
     const task = makeTask("task-1");
     const onOpenChange = vi.fn();

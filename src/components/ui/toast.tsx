@@ -25,16 +25,20 @@ export function ToastViewport() {
   const { t } = useTranslation();
   const toasts = useToastStore((s) => s.toasts);
   const dismissToast = useToastStore((s) => s.dismissToast);
+  const hideToast = useToastStore((s) => s.hideToast);
   const clearToasts = useToastStore((s) => s.clearToasts);
   const reduceMotion = useReducedMotion();
   const [expanded, setExpanded] = useState(false);
 
   const ordered = useMemo(() => orderToasts(toasts), [toasts]);
-  const undoCount = ordered.filter((toast) => toast.onAutoCommit).length;
+  const shown = ordered.filter((toast) => !toast.hidden);
+  // Closed undo toasts render nothing but stay mounted: their timers own the commit.
+  const closedUndo = ordered.filter((toast) => toast.hidden);
+  const undoCount = shown.filter((toast) => toast.onAutoCommit).length;
   // Always keep every Undo toast visible even when collapsed.
   const collapsedLimit = Math.max(COLLAPSED_VISIBLE, undoCount);
-  const visible = expanded ? ordered : ordered.slice(0, collapsedLimit);
-  const hiddenCount = ordered.length - visible.length;
+  const visible = expanded ? shown : shown.slice(0, collapsedLimit);
+  const hiddenCount = shown.length - visible.length;
 
   useEffect(() => {
     if (hiddenCount === 0 && expanded) setExpanded(false);
@@ -50,17 +54,21 @@ export function ToastViewport() {
       aria-atomic="false"
     >
       <AnimatePresence initial={false}>
-        {visible.map((toast) => (
+        {[...closedUndo, ...visible].map((toast) => (
           <ToastItem
             key={toast.id}
             toast={toast}
             reduceMotion={!!reduceMotion}
             dismissLabel={t("toast.dismiss")}
             onDismiss={() => dismissToast(toast.id)}
+            onHide={() => {
+              hideToast(toast.id);
+              toast.onHide?.();
+            }}
           />
         ))}
       </AnimatePresence>
-      {hiddenCount > 0 || expanded || ordered.length > 1 ? (
+      {hiddenCount > 0 || expanded || shown.length > 1 ? (
         <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-2">
           {hiddenCount > 0 || expanded ? (
             <button
@@ -71,7 +79,7 @@ export function ToastViewport() {
               {expanded ? t("toast.showLess") : t("toast.showMore", { count: hiddenCount })}
             </button>
           ) : null}
-          {ordered.length > 1 ? (
+          {shown.length > 1 ? (
             <button
               type="button"
               onClick={() => clearToasts()}
@@ -91,12 +99,14 @@ function ToastItem({
   toast,
   reduceMotion,
   onDismiss,
+  onHide,
   dismissLabel,
 }: {
   toast: AppToast;
   reduceMotion: boolean;
   dismissLabel: string;
   onDismiss: () => void;
+  onHide: () => void;
 }) {
   const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const duration = toast.durationMs ?? TOAST_TIMEOUT_MS;
@@ -114,9 +124,11 @@ function ToastItem({
   const onAutoCommitRef = useRef(toast.onAutoCommit);
   const actionRef = useRef(toast.action);
   const onDismissRef = useRef(onDismiss);
+  const onHideRef = useRef(onHide);
   onAutoCommitRef.current = toast.onAutoCommit;
   actionRef.current = toast.action;
   onDismissRef.current = onDismiss;
+  onHideRef.current = onHide;
   // CSS countdown pauses via animation-play-state; remount key resets on resume.
   const [countdownKey, setCountdownKey] = useState(0);
   const [countdownPaused, setCountdownPaused] = useState(false);
@@ -157,13 +169,22 @@ function ToastItem({
   }, []);
 
   const resumeTimer = useCallback(() => {
-    if (settledRef.current) return;
+    // Hiding a focused toast also fires blur, so a resume can arrive while the
+    // timer already runs; a second timer would outlive the unmount cleanup.
+    if (settledRef.current || !pausedRef.current) return;
     if (remainingRef.current <= 0) {
       settleCommit();
       return;
     }
     startTimer();
   }, [settleCommit, startTimer]);
+
+  // Closing an undo toast clears the notice, not the decision: the window keeps
+  // running from where hover or focus paused it, and Mod+Z still reaches it.
+  const closeKeepingWindow = useCallback(() => {
+    resumeTimer();
+    onHideRef.current();
+  }, [resumeTimer]);
 
   useEffect(() => {
     startTimer();
@@ -185,6 +206,7 @@ function ToastItem({
         toast.tone === "success" && "border-border-success-strong",
         toast.tone === "error" && "border-border-danger-strong",
         toast.tone === "info" && "border-border-subtle",
+        toast.hidden && "hidden",
       )}
       onMouseEnter={pauseTimer}
       onMouseLeave={resumeTimer}
@@ -226,7 +248,7 @@ function ToastItem({
         size="icon"
         className="h-11 w-11 shrink-0 md:h-8 md:w-8"
         aria-label={dismissLabel}
-        onClick={settleCommit}
+        onClick={toast.onAutoCommit ? closeKeepingWindow : settleCommit}
       >
         <X className="h-3.5 w-3.5" />
       </Button>

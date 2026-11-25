@@ -173,6 +173,20 @@ impl AppLifecycle {
     pub fn set_phase(&self, phase: AppLifecyclePhase) {
         self.0.store(phase as u8, Ordering::SeqCst);
     }
+
+    /// Whether the app has committed to exiting.
+    ///
+    /// ARC-72: `quit_requested` is also set by restart drains (updater
+    /// install, shutdown/sleep/hibernate completion actions), which return to
+    /// `Running` when the drain times out, the action fails or the machine
+    /// wakes. Long-lived background loops therefore end only on this; while
+    /// `quit_requested` alone is set they pause their work and keep running.
+    pub fn exit_committed(&self) -> bool {
+        matches!(
+            self.phase(),
+            AppLifecyclePhase::ExitDraining | AppLifecyclePhase::ExitReady
+        )
+    }
 }
 
 pub struct ActiveSupervisorGuard(Arc<AtomicUsize>);
@@ -685,36 +699,39 @@ pub fn run() {
 
     let builder = tauri::Builder::default()
         .plugin(
-            tauri_plugin_log::Builder::new()
-                .targets({
-                    let mut targets = vec![tauri_plugin_log::Target::new(
-                        tauri_plugin_log::TargetKind::LogDir {
-                            file_name: Some("vibe".to_string()),
-                        },
-                    )];
-                    if cfg!(debug_assertions) {
-                        targets.push(tauri_plugin_log::Target::new(
-                            tauri_plugin_log::TargetKind::Webview,
-                        ));
-                        targets.push(tauri_plugin_log::Target::new(
-                            tauri_plugin_log::TargetKind::Stdout,
-                        ));
-                    }
-                    targets
-                })
-                .level(if cfg!(debug_assertions) {
-                    log::LevelFilter::Trace
-                } else {
-                    log::LevelFilter::Info
-                })
-                // PERF-12: the plugin defaults to a 40 KB cap with KeepOne, which
-                // discards earlier content. A download manager running several
-                // concurrent tasks fills that in minutes, so by the time a user
-                // reports a problem the relevant lines are already gone -- which
-                // also defeats the "open log directory" recovery entry from UX-01.
-                .max_file_size(5_000_000)
-                .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepSome(5))
-                .build(),
+            // SEC-29: crates that log credentials are capped in every build.
+            logging::with_log_level_caps(
+                tauri_plugin_log::Builder::new()
+                    .targets({
+                        let mut targets = vec![tauri_plugin_log::Target::new(
+                            tauri_plugin_log::TargetKind::LogDir {
+                                file_name: Some("vibe".to_string()),
+                            },
+                        )];
+                        if cfg!(debug_assertions) {
+                            targets.push(tauri_plugin_log::Target::new(
+                                tauri_plugin_log::TargetKind::Webview,
+                            ));
+                            targets.push(tauri_plugin_log::Target::new(
+                                tauri_plugin_log::TargetKind::Stdout,
+                            ));
+                        }
+                        targets
+                    })
+                    .level(if cfg!(debug_assertions) {
+                        log::LevelFilter::Trace
+                    } else {
+                        log::LevelFilter::Info
+                    })
+                    // PERF-12: the plugin defaults to a 40 KB cap with KeepOne, which
+                    // discards earlier content. A download manager running several
+                    // concurrent tasks fills that in minutes, so by the time a user
+                    // reports a problem the relevant lines are already gone -- which
+                    // also defeats the "open log directory" recovery entry from UX-01.
+                    .max_file_size(5_000_000)
+                    .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepSome(5)),
+            )
+            .build(),
         )
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             tracing::info!(args = ?args, "single-instance launch received");
@@ -884,6 +901,13 @@ pub fn run() {
         if matches!(&event, RunEvent::Resumed) {
             if let Some(state) = app_handle.try_state::<AppState>() {
                 state.scheduler.notify_speed_policy_changed();
+            }
+        }
+        // SEC-24: a bootstrap file left behind would point the extension at
+        // a port another process may take over after this app is gone.
+        if matches!(&event, RunEvent::Exit) {
+            if let Some(state) = app_handle.try_state::<AppState>() {
+                browser_realtime::remove_bootstrap_file(&state.browser_realtime);
             }
         }
         if let RunEvent::ExitRequested { api, .. } = event {
@@ -1116,11 +1140,13 @@ async fn run_post_app_state_services(
                     }
                 };
                 for task in tasks {
+                    // ARC-74: task lock before lifecycle gate, matching
+                    // `Scheduler::start_task`.
+                    let _guard = state.task_runtime_locks.lock(&task.id).await;
                     let _lifecycle_guard = state.lifecycle_gate.lock().await;
                     if state.quit_requested.load(Ordering::SeqCst) {
                         break;
                     }
-                    let _guard = state.task_runtime_locks.lock(&task.id).await;
                     if !db::bt_seeding_status(&state.pool, &task.id)
                         .await
                         .ok()
@@ -1578,6 +1604,40 @@ fn browser_handoff_files_from_args(args: Vec<String>) -> Vec<std::path::PathBuf>
         }
     }
     files
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::{AppLifecycle, AppLifecyclePhase, ExitClaim};
+
+    /// ARC-72: restart drains (updater, shutdown/sleep completion actions) are
+    /// revocable and must not count as an exit; only a claimed exit does.
+    #[test]
+    fn only_a_claimed_exit_is_committed() {
+        let lifecycle = AppLifecycle::default();
+        assert!(!lifecycle.exit_committed());
+
+        assert!(lifecycle.transition(
+            AppLifecyclePhase::Running,
+            AppLifecyclePhase::RestartDraining
+        ));
+        assert!(
+            !lifecycle.exit_committed(),
+            "a restart drain can be revoked"
+        );
+        assert!(lifecycle.transition(
+            AppLifecyclePhase::RestartDraining,
+            AppLifecyclePhase::RestartReady
+        ));
+        assert!(!lifecycle.exit_committed());
+        assert!(lifecycle.transition(AppLifecyclePhase::RestartReady, AppLifecyclePhase::Running));
+        assert!(!lifecycle.exit_committed(), "revoked: back to running");
+
+        assert_eq!(lifecycle.claim_exit(), ExitClaim::StartDrain);
+        assert!(lifecycle.exit_committed());
+        lifecycle.set_phase(AppLifecyclePhase::ExitReady);
+        assert!(lifecycle.exit_committed());
+    }
 }
 
 #[cfg(test)]

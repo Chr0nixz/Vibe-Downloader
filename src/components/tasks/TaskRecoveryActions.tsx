@@ -61,6 +61,12 @@ export function restartCost(task: Pick<Task, "downloadedBytes" | "totalSize">, t
     : t("recovery.restartCostUnknownTotal", { downloaded });
 }
 
+/** The same price for a row too dense for the full sentence. */
+export function restartCostShort(task: Pick<Task, "downloadedBytes">, t: TFunction): string | null {
+  if (task.downloadedBytes <= 0) return null;
+  return t("recovery.restartCostShort", { downloaded: formatBytes(task.downloadedBytes) });
+}
+
 export function TaskRecoveryActions({
   task,
   onResolve,
@@ -176,8 +182,8 @@ export function TaskRecoveryActions({
 /**
  * The problem statement every recovery surface opens with: the concern (same
  * vocabulary as the Recovery Center groups), the verdict, and the mechanism
- * behind it. The details panel, the Attention Center and the Recovery Center
- * all render this, so one failure reads the same wherever it is opened.
+ * behind it. The details panel and the Recovery Center both render this, so one
+ * failure reads the same wherever it is opened.
  */
 export function RecoveryProblem({
   task,

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -38,7 +38,6 @@ describe("Sidebar task-view grouping", () => {
     }
     // Failed and Needs attention are one destination now, not two entries.
     expect(desktopNav().queryByRole("button", { name: "nav.failed" })).not.toBeInTheDocument();
-    expect(desktopNav().queryByRole("button", { name: "attentionCenter.title" })).not.toBeInTheDocument();
     expect(desktopNav().queryByRole("button", { name: "nav.queue" })).not.toBeInTheDocument();
     expect(desktopNav().queryByRole("button", { name: "nav.paused" })).not.toBeInTheDocument();
 
@@ -51,6 +50,17 @@ describe("Sidebar task-view grouping", () => {
     expect(desktopNav().getByRole("button", { name: "nav.paused" })).toBeInTheDocument();
     fireEvent.click(desktopNav().getByRole("button", { name: "nav.queue" }));
     expect(useTaskUIStore.getState().nav).toBe("queue");
+  });
+
+  it("closes the narrow window's More menu once a destination is chosen", async () => {
+    renderSidebar();
+
+    fireEvent.click(screen.getByRole("button", { name: "nav.more" }));
+    const menu = await screen.findByRole("dialog");
+    fireEvent.click(within(menu).getByRole("button", { name: "nav.queue" }));
+
+    expect(useTaskUIStore.getState().nav).toBe("queue");
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
   });
 
   it("opens the group when the current view is one of its task states", () => {

@@ -35,6 +35,10 @@ interface TaskUIStore {
   toolPanelOpen: boolean;
   /** Row height preset for the task list. */
   rowDensity: RowDensity;
+  /** True while the pointer is moving over the task list, and for a short rest
+   * after it stops. Rows keep their places then, so the next click lands on the
+   * task it was aimed at; the list settles once the pointer leaves or goes idle. */
+  listPointerHold: boolean;
   /** Bumped to ask the shell to open the global speed-limit panel. The counter
    * (not a boolean) means repeated requests from the command palette still fire
    * even if a previous one was never consumed. */
@@ -55,6 +59,7 @@ interface TaskUIStore {
   setDetailOpen: (open: boolean) => void;
   setToolPanelOpen: (open: boolean) => void;
   setRowDensity: (density: RowDensity) => void;
+  setListPointerHold: (held: boolean) => void;
   requestSpeedLimitPanel: () => void;
   addPendingDelete: (id: string) => void;
   addPendingDeletes: (ids: string[]) => void;
@@ -70,8 +75,10 @@ export const useTaskUIStore = create<TaskUIStore>((set) => ({
   selectionAnchorId: null,
   nav: "all",
   search: "",
-  sortKey: "updated_at",
-  sortDirection: "desc",
+  // Stable status groups rather than "updated": every progress write bumps
+  // updated_at, which moved rows under the cursor and ranked failed rows last.
+  sortKey: "status",
+  sortDirection: "asc",
   filters: {
     fileType: "all",
     source: "all",
@@ -81,6 +88,7 @@ export const useTaskUIStore = create<TaskUIStore>((set) => ({
   detailOpen: false,
   toolPanelOpen: false,
   rowDensity: readStoredRowDensity(),
+  listPointerHold: false,
   speedLimitPanelRequest: 0,
   pendingDeleteIds: [],
 
@@ -130,6 +138,12 @@ export const useTaskUIStore = create<TaskUIStore>((set) => ({
       // Storage may be unavailable (private mode); the in-memory choice still applies.
     }
     set({ rowDensity: density });
+  },
+
+  // Called on every pointer move over the list, so an unchanged value must not
+  // notify the store's subscribers.
+  setListPointerHold: (held) => {
+    if (useTaskUIStore.getState().listPointerHold !== held) set({ listPointerHold: held });
   },
 
   requestSpeedLimitPanel: () => set((state) => ({ speedLimitPanelRequest: state.speedLimitPanelRequest + 1 })),

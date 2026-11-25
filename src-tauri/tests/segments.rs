@@ -1,5 +1,6 @@
 mod common;
 
+use sqlx::Row;
 use tauri_app_lib::{
     commands::tasks::{local_resume_error, resume_mismatch_message, segment_resume_error},
     db,
@@ -724,6 +725,249 @@ async fn queued_task_query_uses_fifo_order() {
             .map(|task| task.id.as_str())
             .collect::<Vec<_>>(),
         vec!["task-first", "task-second"]
+    );
+}
+
+fn status_sort_query(direction: &str, page_size: i64) -> db::TaskListQuery {
+    db::TaskListQuery {
+        nav: "all".to_string(),
+        search: String::new(),
+        sort_key: "status".to_string(),
+        sort_direction: direction.to_string(),
+        file_type: "all".to_string(),
+        source: "all".to_string(),
+        failure: "all".to_string(),
+        resume: "all".to_string(),
+        page: 0,
+        page_size,
+        cursor_value: None,
+        cursor_id: None,
+    }
+}
+
+/// Walks the cursor pages the way `list_tasks_cursor` does.
+async fn status_sort_ids(pool: &sqlx::SqlitePool, direction: &str, page_size: i64) -> Vec<String> {
+    let mut query = status_sort_query(direction, page_size);
+    let mut ids = Vec::new();
+    loop {
+        let page = db::list_task_records_cursor(pool, &query)
+            .await
+            .expect("status sort page");
+        ids.extend(page.items.iter().map(|task| task.id.clone()));
+        if !page.has_more {
+            return ids;
+        }
+        let last = page.items.last().expect("last row of a full page");
+        query.cursor_value = Some(db::status_group_cursor_value(
+            last.status,
+            &last.created_at,
+            page.completed_at(&last.id),
+        ));
+        query.cursor_id = Some(last.id.clone());
+    }
+}
+
+#[tokio::test]
+async fn status_sort_cursor_uses_the_completion_time_the_page_read() {
+    let (_db, pool) = test_pool("status-cursor-snapshot").await;
+    for (id, status, created_at) in [
+        (
+            "active-new",
+            TaskStatus::Downloading,
+            "2024-03-03T00:00:00+00:00",
+        ),
+        (
+            "active-mid",
+            TaskStatus::Downloading,
+            "2024-03-02T00:00:00+00:00",
+        ),
+        (
+            "active-old",
+            TaskStatus::Downloading,
+            "2024-03-01T00:00:00+00:00",
+        ),
+        ("queued", TaskStatus::Queued, "2024-01-01T00:00:00+00:00"),
+    ] {
+        let mut task = sample_task(id, 100);
+        task.status = status;
+        task.created_at = created_at.to_string();
+        db::insert_task_record(&pool, &task)
+            .await
+            .expect("insert status task");
+    }
+
+    let mut query = status_sort_query("asc", 3);
+    let first = db::list_task_records_cursor(&pool, &query)
+        .await
+        .expect("first page");
+    let last = first.items.last().expect("last row of the first page");
+    assert_eq!(last.id, "active-old");
+    assert!(first.has_more);
+
+    // The page's last row finishes before the cursor is built. A cursor that
+    // read the new completion time would sit above every downloading row and
+    // hand the whole group back on the next page.
+    sqlx::query("UPDATE tasks SET status = 'completed', completed_at = ? WHERE id = ?")
+        .bind("2024-06-01T00:00:00+00:00")
+        .bind("active-old")
+        .execute(&pool)
+        .await
+        .expect("complete the last row");
+
+    assert_eq!(first.completed_at(&last.id), None);
+    query.cursor_value = Some(db::status_group_cursor_value(
+        last.status,
+        &last.created_at,
+        first.completed_at(&last.id),
+    ));
+    query.cursor_id = Some(last.id.clone());
+    let second = db::list_task_records_cursor(&pool, &query)
+        .await
+        .expect("second page");
+    assert_eq!(
+        second
+            .items
+            .iter()
+            .map(|task| task.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["queued", "active-old"]
+    );
+}
+
+#[tokio::test]
+async fn status_sort_groups_rows_and_pages_each_row_once() {
+    let (_db, pool) = test_pool("status-groups").await;
+    let same_moment = "2024-03-01T00:00:00+00:00";
+    let rows: [(&str, TaskStatus, &str, Option<&str>); 12] = [
+        (
+            "done-old",
+            TaskStatus::Completed,
+            "2024-01-01T00:00:00+00:00",
+            Some("2024-01-02T00:00:00+00:00"),
+        ),
+        // Created long ago but finished last: "recent" is about the finish.
+        (
+            "done-new",
+            TaskStatus::Completed,
+            "2023-01-01T00:00:00+00:00",
+            Some("2024-01-05T00:00:00+00:00"),
+        ),
+        // Finished before migration 013, so it has only its creation time.
+        (
+            "done-legacy",
+            TaskStatus::Completed,
+            "2024-01-03T00:00:00+00:00",
+            None,
+        ),
+        (
+            "paused",
+            TaskStatus::Paused,
+            "2024-09-01T00:00:00+00:00",
+            None,
+        ),
+        (
+            "queued",
+            TaskStatus::Queued,
+            "2024-01-01T00:00:00+00:00",
+            None,
+        ),
+        (
+            "waiting",
+            TaskStatus::WaitingNetwork,
+            "2024-01-01T00:00:00+00:00",
+            None,
+        ),
+        (
+            "retrying",
+            TaskStatus::Retrying,
+            "2024-01-02T00:00:00+00:00",
+            None,
+        ),
+        // A timestamp shared across a page boundary must not lose or repeat a row.
+        ("active-c", TaskStatus::Downloading, same_moment, None),
+        ("active-a", TaskStatus::Downloading, same_moment, None),
+        ("active-b", TaskStatus::Downloading, same_moment, None),
+        (
+            "failed",
+            TaskStatus::Failed,
+            "2024-01-01T00:00:00+00:00",
+            None,
+        ),
+        (
+            "attention",
+            TaskStatus::NeedsAttention,
+            "2024-01-02T00:00:00+00:00",
+            None,
+        ),
+    ];
+    for (id, status, created_at, completed_at) in rows {
+        let mut task = sample_task(id, 100);
+        task.status = status;
+        task.created_at = created_at.to_string();
+        // Progress bumps this on every write, so the order must not read it.
+        task.updated_at = format!("2025-01-01T00:00:{:02}+00:00", id.len());
+        db::insert_task_record(&pool, &task)
+            .await
+            .expect("insert status task");
+        sqlx::query("UPDATE tasks SET completed_at = ? WHERE id = ?")
+            .bind(completed_at)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .expect("set completed_at");
+    }
+
+    let expected = [
+        "attention",
+        "failed",
+        "active-a",
+        "active-b",
+        "active-c",
+        "retrying",
+        "waiting",
+        "queued",
+        "paused",
+        "done-new",
+        "done-legacy",
+        "done-old",
+    ];
+    for page_size in [1, 2, 5, 100] {
+        assert_eq!(
+            status_sort_ids(&pool, "asc", page_size).await,
+            expected,
+            "page size {page_size}"
+        );
+    }
+
+    // Descending flips the groups; a group still reads newest first.
+    let descending = status_sort_ids(&pool, "desc", 2).await;
+    assert_eq!(&descending[..3], ["done-new", "done-legacy", "done-old"]);
+    assert_eq!(&descending[10..], ["attention", "failed"]);
+}
+
+#[tokio::test]
+async fn status_sort_first_page_is_served_by_its_index() {
+    let (_db, pool) = test_pool("status-group-plan").await;
+    let sql = format!(
+        "EXPLAIN QUERY PLAN SELECT id FROM tasks ORDER BY {} ASC, {} DESC, id ASC LIMIT 101",
+        db::STATUS_GROUP_SQL,
+        db::STATUS_GROUP_TIME_SQL
+    );
+    let plan = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .fetch_all(&pool)
+        .await
+        .expect("explain status sort")
+        .iter()
+        .map(|row| row.get::<String, _>("detail"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    assert!(
+        plan.contains("idx_tasks_status_group"),
+        "the default sort must not fall back to sorting the table: {plan}"
+    );
+    assert!(
+        !plan.contains("TEMP B-TREE"),
+        "unexpected sort step: {plan}"
     );
 }
 

@@ -99,9 +99,10 @@ describe("toast soft-delete lifecycle", () => {
     expect(useToastStore.getState().toasts).toHaveLength(0);
   });
 
-  it("dismiss X commits without calling Undo", () => {
+  it("dismiss X hides the notice and commits only when the window ends", () => {
     const onAutoCommit = vi.fn();
     const onUndo = vi.fn();
+    const onHide = vi.fn();
 
     render(<ToastViewport />);
     act(() => {
@@ -110,14 +111,171 @@ describe("toast soft-delete lifecycle", () => {
         title: "Deleted demo.zip",
         durationMs: UNDO_TOAST_TIMEOUT_MS,
         onAutoCommit,
+        onHide,
         action: { label: "toast.undo", onClick: onUndo },
       });
     });
 
+    act(() => {
+      vi.advanceTimersByTime(2_000);
+    });
     fireEvent.click(screen.getByRole("button", { name: "toast.dismiss" }));
+    expect(onHide).toHaveBeenCalledTimes(1);
+    expect(onAutoCommit).not.toHaveBeenCalled();
+    expect(useToastStore.getState().toasts[0]?.hidden).toBe(true);
+    expect(screen.getByText("Deleted demo.zip").closest('[role="status"]')).toHaveClass("hidden");
+
+    act(() => {
+      vi.advanceTimersByTime(UNDO_TOAST_TIMEOUT_MS - 2_000 - 1);
+    });
+    expect(onAutoCommit).not.toHaveBeenCalled();
+
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
     expect(onAutoCommit).toHaveBeenCalledTimes(1);
     expect(onUndo).not.toHaveBeenCalled();
     expect(useToastStore.getState().toasts).toHaveLength(0);
+  });
+
+  it("a hover-paused toast resumes its window once when X closes it", () => {
+    const onAutoCommit = vi.fn();
+
+    render(<ToastViewport />);
+    act(() => {
+      useToastStore.getState().addToast({
+        tone: "info",
+        title: "Deleted demo.zip",
+        durationMs: UNDO_TOAST_TIMEOUT_MS,
+        onAutoCommit,
+        action: { label: "toast.undo", onClick: vi.fn() },
+      });
+    });
+
+    const toast = screen.getByRole("status");
+    fireEvent.mouseEnter(toast);
+    act(() => {
+      vi.advanceTimersByTime(UNDO_TOAST_TIMEOUT_MS + 5_000);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "toast.dismiss", hidden: true }));
+    fireEvent.mouseLeave(toast);
+    expect(onAutoCommit).not.toHaveBeenCalled();
+
+    act(() => {
+      vi.advanceTimersByTime(UNDO_TOAST_TIMEOUT_MS);
+    });
+    expect(onAutoCommit).toHaveBeenCalledTimes(1);
+  });
+
+  it("undoLatest reverses the newest removal, even after its notice was closed", () => {
+    const firstUndo = vi.fn();
+    const secondUndo = vi.fn();
+    const firstCommit = vi.fn();
+    const secondCommit = vi.fn();
+
+    render(<ToastViewport />);
+    act(() => {
+      useToastStore.getState().addToast({
+        tone: "info",
+        title: "Deleted first.zip",
+        durationMs: UNDO_TOAST_TIMEOUT_MS,
+        onAutoCommit: firstCommit,
+        action: { label: "undo-first", onClick: firstUndo },
+      });
+      useToastStore.getState().addToast({
+        tone: "info",
+        title: "Deleted second.zip",
+        durationMs: UNDO_TOAST_TIMEOUT_MS,
+        onAutoCommit: secondCommit,
+        action: { label: "undo-second", onClick: secondUndo },
+      });
+    });
+    fireEvent.click(screen.getAllByRole("button", { name: "toast.dismiss" })[0]!);
+
+    act(() => {
+      expect(useToastStore.getState().undoLatest()).toBe(true);
+    });
+    expect(secondUndo).toHaveBeenCalledTimes(1);
+    expect(firstUndo).not.toHaveBeenCalled();
+
+    act(() => {
+      vi.advanceTimersByTime(UNDO_TOAST_TIMEOUT_MS);
+    });
+    expect(secondCommit).not.toHaveBeenCalled();
+    expect(firstCommit).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      expect(useToastStore.getState().undoLatest()).toBe(false);
+    });
+  });
+
+  it("blocks a commit that fires after undo, without the caller keeping its own flag", () => {
+    // A toast removed from the store stays mounted for its exit animation with
+    // its timer still armed. The late timer calls the callback the toast held.
+    const onAutoCommit = vi.fn();
+    const onUndo = vi.fn();
+    useToastStore.getState().addToast({
+      tone: "info",
+      title: "Deleted demo.zip",
+      durationMs: UNDO_TOAST_TIMEOUT_MS,
+      onAutoCommit,
+      action: { label: "toast.undo", onClick: onUndo },
+    });
+    const held = useToastStore.getState().toasts[0]!;
+
+    expect(useToastStore.getState().undoLatest()).toBe(true);
+    held.onAutoCommit?.();
+    held.action?.onClick();
+
+    expect(onUndo).toHaveBeenCalledTimes(1);
+    expect(onAutoCommit).not.toHaveBeenCalled();
+  });
+
+  it("blocks an undo that arrives after the commit", () => {
+    const onAutoCommit = vi.fn();
+    const onUndo = vi.fn();
+    useToastStore.getState().addToast({
+      tone: "info",
+      title: "Deleted demo.zip",
+      durationMs: UNDO_TOAST_TIMEOUT_MS,
+      onAutoCommit,
+      action: { label: "toast.undo", onClick: onUndo },
+    });
+    const held = useToastStore.getState().toasts[0]!;
+
+    held.onAutoCommit?.();
+    held.action?.onClick();
+
+    expect(onAutoCommit).toHaveBeenCalledTimes(1);
+    expect(onUndo).not.toHaveBeenCalled();
+  });
+
+  it("a keyed replacement commits the removal it replaces and guards the new one separately", () => {
+    const firstCommit = vi.fn();
+    const secondCommit = vi.fn();
+    const secondUndo = vi.fn();
+    const add = (onAutoCommit: () => void, onClick: () => void) =>
+      useToastStore.getState().addToast({
+        tone: "info",
+        title: "Deleted",
+        key: "bulk-soft-delete",
+        durationMs: UNDO_TOAST_TIMEOUT_MS,
+        onAutoCommit,
+        action: { label: "toast.undo", onClick },
+      });
+
+    add(firstCommit, vi.fn());
+    add(secondCommit, secondUndo);
+    expect(firstCommit).toHaveBeenCalledTimes(1);
+    expect(useToastStore.getState().toasts).toHaveLength(1);
+
+    // Re-adding the same commit is an update, not a new removal.
+    add(secondCommit, secondUndo);
+    expect(secondCommit).not.toHaveBeenCalled();
+
+    expect(useToastStore.getState().undoLatest()).toBe(true);
+    expect(secondUndo).toHaveBeenCalledTimes(1);
+    expect(secondCommit).not.toHaveBeenCalled();
   });
 
   it("clearAll button commits pending soft-deletes", () => {

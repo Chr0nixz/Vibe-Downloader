@@ -3,7 +3,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use sqlx::{migrate::MigrateError, sqlite::SqlitePoolOptions, SqlitePool, Transaction};
+use sqlx::{
+    migrate::MigrateError,
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+    SqlitePool, Transaction,
+};
 
 pub struct DbConnection {
     pub pool: SqlitePool,
@@ -65,6 +69,16 @@ pub fn is_sqlite_busy_message(message: &str) -> bool {
 pub fn sqlite_busy_backoff(attempt: u32) -> std::time::Duration {
     let shift = attempt.saturating_sub(1).min(16);
     std::time::Duration::from_millis(SQLITE_BUSY_BASE_DELAY_MS << shift)
+}
+
+/// ARC-79: connect options for a database file, built from the path itself.
+///
+/// A `sqlite:{path}?mode=…` URL is parsed by splitting on `?` and
+/// percent-decoding the rest, so a data directory whose name contains `?`,
+/// `#` or `%` opened a different file (or failed to open). The structured
+/// filename is handed to SQLite unchanged.
+pub(crate) fn sqlite_file_options(path: &Path) -> SqliteConnectOptions {
+    SqliteConnectOptions::new().filename(path)
 }
 
 async fn run_migrations(pool: &SqlitePool) -> Result<(), MigrateError> {
@@ -146,8 +160,6 @@ fn migration_recovery_reason(error: &MigrateError) -> &'static str {
 }
 
 async fn open_pool(db_path: &Path) -> Result<SqlitePool, String> {
-    let url = format!("sqlite:{}?mode=rwc", db_path.display());
-
     SqlitePoolOptions::new()
         .max_connections(16)
         .after_connect(|connection, _metadata| {
@@ -170,7 +182,7 @@ async fn open_pool(db_path: &Path) -> Result<SqlitePool, String> {
                 Ok(())
             })
         })
-        .connect(&url)
+        .connect_with(sqlite_file_options(db_path).create_if_missing(true))
         .await
         .map_err(|e| format!("Database connection failed: {e}"))
 }
@@ -221,10 +233,9 @@ pub(crate) async fn create_verified_backup(
         .await
         .map_err(|e| format!("Failed to create a consistent database backup: {e}"))?;
 
-    let backup_url = format!("sqlite:{}?mode=ro", backup_path.display());
     let verification_pool = SqlitePoolOptions::new()
         .max_connections(1)
-        .connect(&backup_url)
+        .connect_with(sqlite_file_options(&backup_path).read_only(true))
         .await
         .map_err(|e| format!("Failed to open the database backup for verification: {e}"))?;
     let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")

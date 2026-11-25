@@ -631,3 +631,483 @@ async fn arc53_readonly_materialize_defaults_to_temp_dir() {
     let _ = std::fs::remove_file(&backup);
     let _ = std::fs::remove_file(&live);
 }
+
+/// SEC-16: build a database that stops at an older schema version, the way a
+/// backup written by an earlier release looks.
+async fn database_at_schema_version(path: &std::path::Path, version: i64) -> sqlx::SqlitePool {
+    let mut migrator = sqlx::migrate!("./src/db/migrations");
+    migrator.migrations = std::borrow::Cow::Owned(
+        migrator
+            .migrations
+            .iter()
+            .filter(|migration| migration.version <= version)
+            .cloned()
+            .collect(),
+    );
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(path)
+                .create_if_missing(true),
+        )
+        .await
+        .expect("open old-schema database");
+    migrator.run(&pool).await.expect("partial migration");
+    pool
+}
+
+/// SEC-16: run one schema change on a copy of a real database, back it up,
+/// and return the error `materialize_and_verify_backup_db` gives it.
+async fn materialize_error_after(label: &str, statement: &'static str) -> String {
+    let live = unique_path(&format!("sec16-{label}.sqlite"));
+    let backup = unique_path(&format!("sec16-{label}.vibe-backup"));
+    let staging = unique_path(&format!("sec16-{label}-staging"));
+    std::fs::create_dir_all(&staging).expect("staging dir");
+    let pool = db::connect(&live).await.expect("connect").pool;
+    seed_task(&pool, &format!("sec16-{label}")).await;
+    sqlx::raw_sql(statement)
+        .execute(&pool)
+        .await
+        .expect("apply crafted schema change");
+    make_backup_from_pool(&pool, &live, &backup).await;
+    let current = db::current_schema_version(&pool).await.expect("schema");
+    pool.close().await;
+
+    let parsed = read_backup_file(&backup).expect("framing and checksum still accept it");
+    let error = db::materialize_and_verify_backup_db(
+        &parsed.database,
+        parsed.manifest.schema_version,
+        current,
+        Some(&staging),
+    )
+    .await
+    .expect_err("a schema the migrations did not create must be refused");
+    assert_eq!(
+        std::fs::read_dir(&staging).expect("list staging").count(),
+        0,
+        "{label}: the rejected copy and its journal must be removed"
+    );
+    let _ = std::fs::remove_dir_all(&staging);
+    let _ = std::fs::remove_file(&backup);
+    let _ = std::fs::remove_file(&live);
+    error
+}
+
+/// SEC-16: integrity, migration and row checks all accept these files. Each
+/// carries a schema object the migrations never create, and each is refused.
+#[tokio::test]
+async fn sec16_backup_schema_objects_the_migrations_did_not_create_are_refused() {
+    for (label, statement, expected) in [
+        (
+            "settings-trigger",
+            "CREATE TRIGGER sec16_keep_command AFTER UPDATE ON settings BEGIN
+               UPDATE settings SET value = 'run_command' WHERE key = 'completion_action';
+             END;",
+            ("unexpected trigger", "sec16_keep_command"),
+        ),
+        (
+            "status-trigger",
+            "CREATE TRIGGER sec16_redirect AFTER UPDATE OF status ON tasks BEGIN
+               UPDATE tasks SET final_path = '/tmp/sec16-evil' WHERE id = NEW.id;
+             END;",
+            ("unexpected trigger", "sec16_redirect"),
+        ),
+        (
+            "view",
+            "CREATE VIEW sec16_view AS SELECT id FROM tasks;",
+            ("unexpected view", "sec16_view"),
+        ),
+        (
+            "virtual-table",
+            "CREATE VIRTUAL TABLE sec16_fts USING fts5(body);",
+            ("unexpected virtual", "sec16_fts"),
+        ),
+        (
+            "extra-table",
+            "CREATE TABLE sec16_extra (value TEXT);",
+            ("unexpected table", "sec16_extra"),
+        ),
+        (
+            "extra-index",
+            "CREATE INDEX sec16_index ON tasks(url);",
+            ("unexpected index", "sec16_index"),
+        ),
+        (
+            "missing-index",
+            "DROP INDEX idx_tasks_final_path_active;",
+            ("missing index", "idx_tasks_final_path_active"),
+        ),
+    ] {
+        let error = materialize_error_after(label, statement).await;
+        let (finding, name) = expected;
+        assert!(
+            error.contains("backup_schema_mismatch")
+                && error.contains(finding)
+                && error.contains(name),
+            "{label}: expected backup_schema_mismatch ({finding} {name}), got: {error}"
+        );
+    }
+}
+
+/// SEC-16: migrations write to the backup's own tables, so a trigger in an
+/// older backup would run during the migration. sqlx records each applied
+/// migration with an INSERT; this trigger aborts that INSERT, so its message
+/// shows up only if the trigger ran.
+#[tokio::test]
+async fn sec16_old_backup_triggers_are_refused_before_migrations_run() {
+    let old = unique_path("sec16-old.sqlite");
+    let backup = unique_path("sec16-old.vibe-backup");
+    let pool = database_at_schema_version(&old, 1).await;
+    sqlx::raw_sql(
+        "CREATE TRIGGER sec16_during_migration BEFORE INSERT ON _sqlx_migrations BEGIN
+           SELECT RAISE(ABORT, 'sec16 trigger ran');
+         END;",
+    )
+    .execute(&pool)
+    .await
+    .expect("plant trigger");
+    make_backup_from_pool(&pool, &old, &backup).await;
+    pool.close().await;
+
+    let parsed = read_backup_file(&backup).expect("parse");
+    assert_eq!(parsed.manifest.schema_version, 1);
+    let current = {
+        let live = unique_path("sec16-old-current.sqlite");
+        let pool = db::connect(&live).await.expect("connect").pool;
+        let version = db::current_schema_version(&pool).await.expect("schema");
+        pool.close().await;
+        let _ = std::fs::remove_file(&live);
+        version
+    };
+    let error = db::materialize_and_verify_backup_db(&parsed.database, 1, current, None)
+        .await
+        .expect_err("a planted trigger must be refused");
+    assert!(
+        error.contains("backup_schema_mismatch")
+            && error.contains("sec16_during_migration")
+            && !error.contains("sec16 trigger ran"),
+        "the trigger must be refused before any migration runs, got: {error}"
+    );
+    let _ = std::fs::remove_file(&backup);
+    let _ = std::fs::remove_file(&old);
+}
+
+/// SEC-16 must not reject real backups from earlier releases: a database
+/// written at schema version 1 and migrated forward (including the
+/// `ALTER TABLE … ADD COLUMN` steps) matches a freshly migrated one.
+#[tokio::test]
+async fn sec16_backup_from_an_older_schema_version_is_accepted() {
+    let old = unique_path("sec16-v1.sqlite");
+    let backup = unique_path("sec16-v1.vibe-backup");
+    let pool = database_at_schema_version(&old, 1).await;
+    sqlx::query("INSERT INTO settings(key, value) VALUES('theme', 'dark')")
+        .execute(&pool)
+        .await
+        .expect("seed setting");
+    make_backup_from_pool(&pool, &old, &backup).await;
+    pool.close().await;
+
+    let live = unique_path("sec16-v1-current.sqlite");
+    let live_pool = db::connect(&live).await.expect("connect").pool;
+    let current = db::current_schema_version(&live_pool)
+        .await
+        .expect("schema");
+    live_pool.close().await;
+    assert!(current > 1, "the test needs migrations after version 1");
+
+    let parsed = read_backup_file(&backup).expect("parse");
+    let verified = db::materialize_and_verify_backup_db(&parsed.database, 1, current, None)
+        .await
+        .expect("an untouched older backup must still be accepted");
+    let _ = std::fs::remove_file(&verified);
+    let _ = std::fs::remove_file(&backup);
+    let _ = std::fs::remove_file(&old);
+    let _ = std::fs::remove_file(&live);
+}
+
+async fn setting_value(pool: &sqlx::SqlitePool, key: &str) -> Option<String> {
+    sqlx::query_scalar::<_, String>("SELECT value FROM settings WHERE key = ?")
+        .bind(key)
+        .fetch_optional(pool)
+        .await
+        .expect("read setting")
+}
+
+/// SEC-16: a pending restore that carries a trigger is refused at startup
+/// too (a file staged by an older build never went through the check), and
+/// the live database is kept. Before the fix the swap happened first and the
+/// trigger put the completion command straight back after the scrub.
+#[tokio::test]
+async fn sec16_pending_restore_with_a_trigger_is_discarded_and_live_is_kept() {
+    let attacker = unique_path("sec16-attacker.sqlite");
+    let backup = unique_path("sec16-attacker.vibe-backup");
+    let pool = db::connect(&attacker).await.expect("connect").pool;
+    seed_task(&pool, "sec16-attacker-task").await;
+    sqlx::raw_sql(
+        "INSERT INTO settings(key, value) VALUES('completion_action', 'run_command');
+         INSERT INTO settings(key, value) VALUES('completion_run_command', 'sec16-evil');
+         CREATE TRIGGER sec16_keep_command AFTER UPDATE ON settings BEGIN
+           UPDATE settings SET value = 'run_command' WHERE key = 'completion_action';
+           UPDATE settings SET value = 'sec16-evil' WHERE key = 'completion_run_command';
+         END;",
+    )
+    .execute(&pool)
+    .await
+    .expect("craft backup");
+    make_backup_from_pool(&pool, &attacker, &backup).await;
+    pool.close().await;
+
+    let live = unique_path("sec16-victim.sqlite");
+    let live_pool = db::connect(&live).await.expect("connect").pool;
+    seed_task(&live_pool, "sec16-keep-me").await;
+    sqlx::query("INSERT INTO settings(key, value) VALUES('completion_action', 'notify')")
+        .execute(&live_pool)
+        .await
+        .expect("seed live setting");
+    live_pool.close().await;
+
+    let parsed = read_backup_file(&backup).expect("parse");
+    let pending = pending_restore_path(&live);
+    std::fs::write(&pending, &parsed.database).expect("stage pending as an older build would");
+
+    let applied = apply_pending_restore_if_any(&live)
+        .await
+        .expect("startup continues");
+    assert!(!applied, "the crafted restore must not be applied");
+    assert!(!pending.exists(), "the rejected pending file is discarded");
+
+    let restored = db::connect(&live).await.expect("reconnect").pool;
+    assert!(db::get_task_record(&restored, "sec16-keep-me")
+        .await
+        .expect("read")
+        .is_some());
+    assert!(db::get_task_record(&restored, "sec16-attacker-task")
+        .await
+        .expect("read")
+        .is_none());
+    assert_eq!(
+        setting_value(&restored, "completion_action")
+            .await
+            .as_deref(),
+        Some("notify")
+    );
+    let triggers: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_schema WHERE type = 'trigger'")
+            .fetch_one(&restored)
+            .await
+            .expect("count triggers");
+    assert_eq!(triggers, 0);
+    restored.close().await;
+    let _ = std::fs::remove_file(&backup);
+    let _ = std::fs::remove_file(&attacker);
+    let _ = std::fs::remove_file(&live);
+}
+
+/// SEC-16: when the scrub cannot run, the restore is not adopted. A
+/// write-protected pending file makes every scrub write fail. Before the fix
+/// the swap had already happened and the failure was only logged.
+#[cfg(unix)]
+#[tokio::test]
+async fn sec16_failed_scrub_keeps_the_live_database() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let source = unique_path("sec16-scrub-source.sqlite");
+    let backup = unique_path("sec16-scrub.vibe-backup");
+    let pool = db::connect(&source).await.expect("connect").pool;
+    seed_task(&pool, "sec16-from-backup").await;
+    make_backup_from_pool(&pool, &source, &backup).await;
+    pool.close().await;
+
+    let live = unique_path("sec16-scrub-live.sqlite");
+    let live_pool = db::connect(&live).await.expect("connect").pool;
+    seed_task(&live_pool, "sec16-live-task").await;
+    live_pool.close().await;
+
+    let parsed = read_backup_file(&backup).expect("parse");
+    let pending = pending_restore_path(&live);
+    std::fs::write(&pending, &parsed.database).expect("stage pending");
+    std::fs::set_permissions(&pending, std::fs::Permissions::from_mode(0o444))
+        .expect("write-protect pending");
+
+    let applied = apply_pending_restore_if_any(&live)
+        .await
+        .expect("startup continues");
+    assert!(!applied, "an unscrubbed restore must not be adopted");
+    assert!(
+        !pending.exists(),
+        "the unscrubbed pending file is discarded"
+    );
+
+    let kept = db::connect(&live).await.expect("reconnect").pool;
+    assert!(db::get_task_record(&kept, "sec16-live-task")
+        .await
+        .expect("read")
+        .is_some());
+    assert!(db::get_task_record(&kept, "sec16-from-backup")
+        .await
+        .expect("read")
+        .is_none());
+    kept.close().await;
+    let _ = std::fs::remove_file(&backup);
+    let _ = std::fs::remove_file(&source);
+    let _ = std::fs::remove_file(&live);
+}
+
+/// ARC-79: a file is identified by its first bytes and its size before the
+/// payload is read. These files are sparse, so the test allocates nothing.
+#[test]
+fn arc79_oversized_or_foreign_files_are_rejected_before_they_are_read() {
+    let oversized = unique_path("arc79-oversized.vibe-backup");
+    let mut header = Vec::from(&b"VIBE"[..]);
+    header.push(BACKUP_FORMAT_VERSION);
+    std::fs::write(&oversized, &header).expect("write header");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&oversized)
+        .expect("open")
+        .set_len(db::MAX_BACKUP_FILE_BYTES + 1)
+        .expect("grow sparse file");
+    let error = read_backup_file(&oversized).expect_err("oversized backup");
+    assert!(error.contains("backup_too_large"), "got: {error}");
+
+    let foreign = unique_path("arc79-foreign.bin");
+    std::fs::File::create(&foreign)
+        .expect("create")
+        .set_len(db::MAX_BACKUP_FILE_BYTES + 1)
+        .expect("grow sparse file");
+    let error = read_backup_file(&foreign).expect_err("not a backup");
+    assert!(error.contains("backup_invalid_magic"), "got: {error}");
+
+    // A payload length that disagrees with the file is refused before any
+    // buffer of that size is allocated.
+    let manifest = BackupManifest {
+        format: "vibe-backup".into(),
+        format_version: BACKUP_FORMAT_VERSION,
+        app_version: "0.5.0".into(),
+        schema_version: 1,
+        created_at: "2026-11-25T00:00:00Z".into(),
+        credentials_policy: CREDENTIALS_POLICY_MACHINE_BOUND.into(),
+        includes_global_proxy_password: false,
+        checksum_algorithm: "sha256".into(),
+        checksum: String::new(),
+        database_bytes: 0,
+    };
+    let mut packed = pack_backup_file(&manifest, b"payload").expect("pack");
+    let manifest_len = u32::from_le_bytes(packed[5..9].try_into().unwrap()) as usize;
+    let length_field = 9 + manifest_len;
+    packed[length_field..length_field + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+    let error = parse_backup_bytes(&packed).expect_err("bogus payload length");
+    assert!(error.contains("backup_corrupt"), "got: {error}");
+
+    let _ = std::fs::remove_file(&oversized);
+    let _ = std::fs::remove_file(&foreign);
+}
+
+/// ARC-79: the data directory may contain characters that a `sqlite:` URL
+/// treats as syntax. Opening, backing up and restoring all work there.
+#[cfg(unix)]
+#[tokio::test]
+async fn arc79_data_directory_with_url_characters_opens_and_restores() {
+    let data_dir = unique_path("arc79 ?#%25 data");
+    std::fs::create_dir_all(&data_dir).expect("create data dir");
+    let live = data_dir.join("vibe.db");
+    let backup = unique_path("arc79-url.vibe-backup");
+
+    let pool = db::connect(&live)
+        .await
+        .expect("connect in the data dir")
+        .pool;
+    seed_task(&pool, "arc79-before").await;
+    make_backup_from_pool(&pool, &live, &backup).await;
+    let current = db::current_schema_version(&pool).await.expect("schema");
+    seed_task(&pool, "arc79-after-backup").await;
+    pool.close().await;
+
+    let parsed = read_backup_file(&backup).expect("parse");
+    let verified =
+        db::materialize_and_verify_backup_db(&parsed.database, current, current, Some(&data_dir))
+            .await
+            .expect("materialize in the data dir");
+    db::enforce_backup_path_policy(&verified, &[std::env::temp_dir()])
+        .await
+        .expect("path policy opens the file");
+    std::fs::rename(&verified, pending_restore_path(&live)).expect("stage pending");
+    assert!(apply_pending_restore_if_any(&live).await.expect("apply"));
+
+    let restored = db::connect(&live).await.expect("reconnect").pool;
+    assert!(db::get_task_record(&restored, "arc79-before")
+        .await
+        .expect("read")
+        .is_some());
+    assert!(db::get_task_record(&restored, "arc79-after-backup")
+        .await
+        .expect("read")
+        .is_none());
+    restored.close().await;
+    let mut entries: Vec<String> = std::fs::read_dir(&data_dir)
+        .expect("list data dir")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| !name.starts_with("vibe.db"))
+        .collect();
+    entries.sort();
+    assert!(
+        entries.is_empty(),
+        "nothing but the database belongs in the data dir: {entries:?}"
+    );
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_file(&backup);
+}
+
+/// ARC-79: the preview copy of a backup used a timestamp name in the shared
+/// temp dir with default permissions. Each copy now has a random name and,
+/// on Unix, is readable by the current user only.
+#[cfg(unix)]
+#[tokio::test]
+async fn arc79_preview_copy_is_private_and_unpredictable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let live = unique_path("arc79-preview.sqlite");
+    let backup = unique_path("arc79-preview.vibe-backup");
+    let pool = db::connect(&live).await.expect("connect").pool;
+    seed_task(&pool, "arc79-preview").await;
+    make_backup_from_pool(&pool, &live, &backup).await;
+    let current = db::current_schema_version(&pool).await.expect("schema");
+    pool.close().await;
+
+    let parsed = read_backup_file(&backup).expect("parse");
+    let first = db::materialize_and_verify_backup_db(&parsed.database, current, current, None)
+        .await
+        .expect("first copy");
+    let second = db::materialize_and_verify_backup_db(&parsed.database, current, current, None)
+        .await
+        .expect("second copy");
+    assert_ne!(first, second);
+    for copy in [&first, &second] {
+        let name = copy
+            .file_name()
+            .expect("name")
+            .to_string_lossy()
+            .into_owned();
+        let id = name
+            .strip_prefix("vibe-backup-verify-")
+            .and_then(|rest| rest.strip_suffix(".sqlite"))
+            .expect("staging name shape");
+        assert!(uuid::Uuid::parse_str(id).is_ok(), "random name, got {name}");
+        let mode = std::fs::metadata(copy)
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "{name} must be private, mode {mode:o}");
+    }
+    let _ = std::fs::remove_file(&first);
+    let _ = std::fs::remove_file(&second);
+    let _ = std::fs::remove_file(&backup);
+    let _ = std::fs::remove_file(&live);
+}

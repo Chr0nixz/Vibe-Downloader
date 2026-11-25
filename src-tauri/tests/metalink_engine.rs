@@ -2492,3 +2492,360 @@ async fn arc34_plan_identity_mismatch_discards_stale_parts() {
     let _ = tokio::fs::remove_file(&final_path_two).await;
     pool.close().await;
 }
+
+// --- FUN-44: manifest files reach their task rows through create_task ------
+
+#[cfg(debug_assertions)]
+fn fun44_creation_state(pool: sqlx::SqlitePool) -> tauri_app_lib::AppState {
+    let downloads = Arc::default();
+    let request_headers = Arc::default();
+    let speed_limiter = GlobalSpeedLimiter::disabled();
+    let engine_registry = Arc::new(tauri_app_lib::download::EngineRegistry::new().unwrap());
+    let task_runtime_locks = Arc::default();
+    let scheduler = Arc::new(tauri_app_lib::scheduler::Scheduler::new(
+        Arc::clone(&downloads),
+        Arc::clone(&request_headers),
+        speed_limiter.clone(),
+        engine_registry.clone(),
+        Arc::clone(&task_runtime_locks),
+    ));
+    tauri_app_lib::AppState {
+        pool,
+        downloads,
+        request_headers,
+        speed_limiter,
+        engine_registry,
+        task_runtime_locks,
+        scheduler,
+        browser_realtime: tauri_app_lib::browser_realtime::BrowserRealtimeState::new(),
+        quit_requested: Arc::default(),
+        lifecycle_gate: Arc::default(),
+        lifecycle: Arc::default(),
+        active_supervisors: Arc::default(),
+        close_request_pending: Arc::default(),
+    }
+}
+
+/// Serves fixed bodies by path; the manifest is added after the server knows
+/// its own address.
+#[cfg(debug_assertions)]
+fn fun44_server(bodies: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>>) -> TestServer {
+    TestServer::start(move |mut stream| {
+        let mut buf = [0u8; 4096];
+        let read = stream.read(&mut buf).unwrap_or(0);
+        if read == 0 {
+            return;
+        }
+        let request = String::from_utf8_lossy(&buf[..read]).to_string();
+        let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+        let body = bodies.lock().unwrap().get(&path).cloned();
+        let (status, body) = match body {
+            Some(body) => ("200 OK", body),
+            None => ("404 Not Found", b"missing".to_vec()),
+        };
+        let _ = write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        if !request.starts_with("HEAD ") {
+            let _ = stream.write_all(&body);
+        }
+    })
+}
+
+#[cfg(debug_assertions)]
+fn fun44_sha256(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Create a Metalink task through `create_task_headless`, assert every file
+/// row received its mirrors and checksum, then download it.
+#[cfg(debug_assertions)]
+async fn fun44_create_and_download(
+    label: &str,
+    manifest_files: &[(&str, &[u8])],
+    file_name: Option<&str>,
+    occupied: &[&str],
+) -> (common::TestPaths, Vec<TaskFileRecord>) {
+    common::install_intranet_test_bypass();
+    let bodies = Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let server = fun44_server(bodies.clone());
+    let mut manifest = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<metalink xmlns=\"urn:ietf:params:xml:ns:metalink\">\n",
+    );
+    for (index, (name, payload)) in manifest_files.iter().enumerate() {
+        let mirror = format!("/m/{index}.bin");
+        bodies
+            .lock()
+            .unwrap()
+            .insert(mirror.clone(), payload.to_vec());
+        manifest.push_str(&format!(
+            "  <file name=\"{name}\">\n    <size>{}</size>\n    <hash type=\"sha-256\">{}</hash>\n    <url priority=\"1\">{}{mirror}</url>\n    <url priority=\"2\">{}/m/gone-{index}.bin</url>\n  </file>\n",
+            payload.len(),
+            fun44_sha256(payload),
+            server.base_url,
+            server.base_url,
+        ));
+    }
+    manifest.push_str("</metalink>\n");
+    bodies
+        .lock()
+        .unwrap()
+        .insert("/bundle.meta4".to_string(), manifest.into_bytes());
+
+    let (_db, pool) = test_pool(label).await;
+    let state = fun44_creation_state(pool.clone());
+    let paths = common::TestPaths::new(label);
+    let save_dir = paths.final_path.parent().unwrap().to_path_buf();
+    for name in occupied {
+        let path = save_dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"user file").unwrap();
+    }
+    let url = format!("{}/bundle.meta4", server.base_url);
+    let authorization = db::create_network_authorization(
+        &pool,
+        tauri_app_lib::download::network_policy::TaskSource::Manual,
+        &url,
+    )
+    .await
+    .unwrap();
+    let mut input = serde_json::json!({
+        "url": url,
+        "saveDir": save_dir,
+        "startPaused": true,
+        "networkAuthorizationId": authorization.id,
+    });
+    if let Some(file_name) = file_name {
+        input["fileName"] = serde_json::json!(file_name);
+    }
+    let task = tauri_app_lib::commands::tasks::create_task_headless(
+        &state,
+        serde_json::from_value(input).unwrap(),
+    )
+    .await
+    .expect("create metalink task");
+
+    let files = db::list_task_file_records(&pool, &task.id).await.unwrap();
+    assert_eq!(files.len(), manifest_files.len());
+    for file in &files {
+        let mirrors = db::list_metalink_resources_for_file(&pool, &file.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            mirrors.len(),
+            2,
+            "FUN-44: {} lost its mirrors",
+            file.relative_path
+        );
+        let checksums = db::list_task_checksum_records_for_file(&pool, &file.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            checksums.len(),
+            1,
+            "FUN-44: {} lost its checksum",
+            file.relative_path
+        );
+    }
+
+    sqlx::query("UPDATE tasks SET status = 'downloading' WHERE id = ?")
+        .bind(&task.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let record = db::get_task_record(&pool, &task.id).await.unwrap().unwrap();
+    new_engine()
+        .download(common::headless_download_context(
+            pool.clone(),
+            record,
+            tokio_util::sync::CancellationToken::new(),
+        ))
+        .await
+        .expect("metalink download");
+    let files = db::list_task_file_records(&pool, &task.id).await.unwrap();
+    for file in &files {
+        let checksums = db::list_task_checksum_records_for_file(&pool, &file.id)
+            .await
+            .unwrap();
+        assert_eq!(checksums[0].status, HashVerificationStatus::Verified);
+    }
+    pool.close().await;
+    drop(server);
+    (paths, files)
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fun44_single_file_renamed_deduplicated_and_sanitised_keeps_mirrors() {
+    let payload = b"fun44 single payload".as_slice();
+    // Manifest name has a directory and a character the planner sanitises;
+    // the dialog renames the file to a name that already exists.
+    let (paths, files) = fun44_create_and_download(
+        "fun44-single",
+        &[("dir/report?.bin", payload)],
+        Some("renamed.bin"),
+        &["renamed.bin"],
+    )
+    .await;
+    let save_dir = paths.final_path.parent().unwrap();
+    assert_eq!(files[0].relative_path, "renamed (1).bin");
+    assert_eq!(
+        std::fs::read(save_dir.join("renamed (1).bin")).unwrap(),
+        payload
+    );
+    assert_eq!(
+        std::fs::read(save_dir.join("renamed.bin")).unwrap(),
+        b"user file"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fun44_multi_file_planned_names_keep_their_mirrors() {
+    let first = b"fun44 first".as_slice();
+    let second = b"fun44 second payload".as_slice();
+    let third = b"fun44 third".as_slice();
+    let (paths, files) = fun44_create_and_download(
+        "fun44-multi",
+        &[
+            ("set/b?.bin", first),
+            ("set/c.bin", second),
+            ("top.bin", third),
+        ],
+        None,
+        &["set/c.bin"],
+    )
+    .await;
+    let save_dir = paths.final_path.parent().unwrap();
+    let planned = files
+        .iter()
+        .map(|file| file.relative_path.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(planned, ["set/b_.bin", "set/c (1).bin", "top.bin"]);
+    assert_eq!(std::fs::read(save_dir.join("set/b_.bin")).unwrap(), first);
+    assert_eq!(
+        std::fs::read(save_dir.join("set/c (1).bin")).unwrap(),
+        second
+    );
+    assert_eq!(std::fs::read(save_dir.join("top.bin")).unwrap(), third);
+    assert_eq!(
+        std::fs::read(save_dir.join("set/c.bin")).unwrap(),
+        b"user file"
+    );
+}
+
+// --- FUN-55: serial resume only continues the mirror that wrote the bytes ---
+
+/// State after: mirror B stored its ETag and failed, then mirror A restarted
+/// the temp file and was interrupted after 4 bytes. B is tried first next.
+async fn fun55_seed_interrupted_task(
+    label: &str,
+    b_url: &str,
+    temp_bytes: &[u8],
+    writer_is_b: bool,
+    paths: &common::TestPaths,
+    pool: &sqlx::SqlitePool,
+) -> String {
+    let task_id = seed_downloadable_metalink_task(
+        pool,
+        label,
+        &[b_url, "http://127.0.0.1:9/never-reached.bin"],
+        10,
+        paths,
+    )
+    .await;
+    let b_id = format!("metalink-c5-res-{label}-0");
+    let a_id = format!("metalink-c5-res-{label}-1");
+    db::update_metalink_resource_validators(pool, &b_id, Some("\"b-etag\""), None)
+        .await
+        .expect("store B validators");
+    tokio::fs::write(&paths.temp, temp_bytes)
+        .await
+        .expect("seed temp bytes");
+    let writer = if writer_is_b {
+        serde_json::json!({ "resource": b_id, "validator": "\"b-etag\"" })
+    } else {
+        serde_json::json!({ "resource": a_id, "validator": null })
+    };
+    tokio::fs::write(
+        tauri_app_lib::download::artifacts::metalink_writer_path(&paths.temp),
+        writer.to_string(),
+    )
+    .await
+    .expect("seed writer record");
+    task_id
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fun55_other_mirror_never_resumes_bytes_it_did_not_write() {
+    common::install_intranet_test_bypass();
+    let payload_b = Arc::new(b"BBBBBBBBBB".to_vec());
+    let range_log = Arc::new(Mutex::new(Vec::new()));
+    let server = start_mirror_server_with_etag(payload_b.clone(), range_log.clone(), "\"b-etag\"");
+    let (_db, pool) = test_pool("fun55-cross").await;
+    let paths = common::TestPaths::new("fun55-cross");
+    let b_url = format!("{}/payload.bin", server.base_url);
+    let task_id =
+        fun55_seed_interrupted_task("fun55-cross", &b_url, b"AAAA", false, &paths, &pool).await;
+
+    let task = db::get_task_record(&pool, &task_id).await.unwrap().unwrap();
+    new_engine()
+        .download(common::headless_download_context(
+            pool.clone(),
+            task,
+            tokio_util::sync::CancellationToken::new(),
+        ))
+        .await
+        .expect("metalink download");
+
+    // Before FUN-55, B's stored ETag let it send `Range: bytes=4-` with
+    // If-Range, receive 206, and publish `AAAABBBBBB`.
+    assert_eq!(
+        std::fs::read(&paths.final_path).unwrap(),
+        payload_b.as_slice()
+    );
+    let ranges = range_log.lock().unwrap().clone();
+    assert!(
+        ranges.iter().all(|range| range.is_empty()),
+        "B must restart from byte 0, got ranges {ranges:?}"
+    );
+    assert!(!tauri_app_lib::download::artifacts::metalink_writer_path(&paths.temp).exists());
+    pool.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fun55_same_mirror_resumes_its_own_bytes() {
+    common::install_intranet_test_bypass();
+    let payload_b = Arc::new(b"BBBBBBBBBB".to_vec());
+    let range_log = Arc::new(Mutex::new(Vec::new()));
+    let server = start_mirror_server_with_etag(payload_b.clone(), range_log.clone(), "\"b-etag\"");
+    let (_db, pool) = test_pool("fun55-same").await;
+    let paths = common::TestPaths::new("fun55-same");
+    let b_url = format!("{}/payload.bin", server.base_url);
+    let task_id =
+        fun55_seed_interrupted_task("fun55-same", &b_url, b"BBBB", true, &paths, &pool).await;
+
+    let task = db::get_task_record(&pool, &task_id).await.unwrap().unwrap();
+    new_engine()
+        .download(common::headless_download_context(
+            pool.clone(),
+            task,
+            tokio_util::sync::CancellationToken::new(),
+        ))
+        .await
+        .expect("metalink download");
+
+    assert_eq!(
+        std::fs::read(&paths.final_path).unwrap(),
+        payload_b.as_slice()
+    );
+    let ranges = range_log.lock().unwrap().clone();
+    assert_eq!(ranges, ["bytes=4-"], "the writer continues its own bytes");
+    pool.close().await;
+}

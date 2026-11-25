@@ -407,47 +407,38 @@ pub async fn create_browser_handoff_task_with_state(
     }
 
     let capture_settings = browser_capture_settings(&state.pool).await?;
-    // B3: the settings toggle only permits presenting a private URL to the
-    // desktop app. It never grants a task permission by itself. Route the
-    // handoff into the main window so the user can authorize this exact target.
-    if capture_settings.allow_intranet_handoff && is_private_handoff_target(&input.url).await {
-        emit_browser_handoff_authorization_required(
-            &app,
-            &BrowserHandoffAuthorizationRequiredPayload {
-                request_id: request_id.clone(),
-                url: input.url.trim().to_string(),
-            },
-        );
-        return Ok(BrowserHandoffResult {
-            request_id,
-            status: "authorization_required".to_string(),
-            task: None,
-            error_message: None,
-        });
-    }
-    let sanitized_headers = sanitize_forwarded_headers(input.forwarded_headers.as_deref());
-    let forwarded_headers = if capture_settings.experimental_capture_enabled {
-        sanitized_headers.clone()
-    } else {
-        Vec::new()
-    };
-    let request_headers = if matches!(
-        capture_settings.forward_headers_mode,
-        BrowserForwardHeadersMode::Enabled
-    ) || input.header_consent_state.as_deref() == Some("allowed")
-    {
-        forwarded_headers
-    } else {
-        Vec::new()
-    };
-
-    let task_result = validate_handoff(
+    let decision = classify_browser_handoff(
         &input,
         &state.engine_registry,
         capture_settings.allow_intranet_handoff,
     )
-    .await
-    .map(|url| CreateTaskInput {
+    .await;
+    let validated = match decision {
+        HandoffDecision::Accepted(url) => Ok(url),
+        HandoffDecision::Rejected(error) => Err(error),
+        // B3: the settings toggle only permits presenting a private URL to the
+        // desktop app. It never grants a task permission by itself. Route the
+        // handoff into the main window so the user can authorize this exact target.
+        HandoffDecision::AuthorizationRequired(url) => {
+            emit_browser_handoff_authorization_required(
+                &app,
+                &BrowserHandoffAuthorizationRequiredPayload {
+                    request_id: request_id.clone(),
+                    url,
+                },
+            );
+            return Ok(BrowserHandoffResult {
+                request_id,
+                status: "authorization_required".to_string(),
+                task: None,
+                error_message: None,
+            });
+        }
+    };
+    let headers = accepted_handoff_headers(&input, &capture_settings);
+    let request_headers = headers.new_task;
+
+    let task_result = validated.map(|url| CreateTaskInput {
         request_profile: None,
         url,
         network_authorization_id: None,
@@ -522,13 +513,7 @@ pub async fn create_browser_handoff_task_with_state(
 
     // FUN-03: same-URL handoff can refresh auth headers on a recoverable task
     // instead of failing duplicate_task. Active downloads are never overwritten.
-    // Use sanitized headers from the resend even when experimental capture is off,
-    // so an explicit browser resend can repair auth_headers_* tasks.
-    let recovery_headers = if !sanitized_headers.is_empty() {
-        sanitized_headers
-    } else {
-        request_headers.clone()
-    };
+    let recovery_headers = headers.recovery;
     if let Some(recovered) = try_recover_auth_header_task(
         &app,
         state,
@@ -660,20 +645,23 @@ const HANDOFF_MAX_BYTES: u64 = 1024 * 1024;
 /// S-2.1: Maximum handoff file name length (consistent with native host `safe_file_stem` output).
 const HANDOFF_FILE_NAME_MAX_LEN: usize = 128;
 
-/// S-2.1: Resolve the handoff directory. Reads the same environment variable as the native host
-/// `VIBE_DOWNLOADER_HANDOFF_DIR` first, falling back to `temp_dir/vibe-downloader-handoff` if unset.
-/// Tests isolate by setting this environment variable to a temp directory.
+/// S-2.1: Resolve the handoff directory. Shared with the native host: `VIBE_DOWNLOADER_HANDOFF_DIR`
+/// first (tests isolate with it), otherwise `handoff` inside the per-user runtime directory (SEC-24).
 pub fn resolve_handoff_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("VIBE_DOWNLOADER_HANDOFF_DIR") {
-        return PathBuf::from(dir);
-    }
-    std::env::temp_dir().join("vibe-downloader-handoff")
+    crate::browser_realtime::handoff_dir()
 }
 
 /// ARC-14: Scan the handoff directory for `*.json` files that pass path validation.
 /// Files written during the AppState gap are recovered at ready-time by this scan.
 pub fn collect_pending_handoff_files() -> Vec<PathBuf> {
-    let handoff_dir = resolve_handoff_dir();
+    // SEC-24: never read handoffs from a directory another user can write to.
+    let handoff_dir = match crate::browser_realtime::ensure_handoff_dir() {
+        Ok(dir) => dir,
+        Err(error) => {
+            tracing::warn!(error = %error, "handoff directory is not private; skipping startup replay");
+            return Vec::new();
+        }
+    };
     let entries = match fs::read_dir(&handoff_dir) {
         Ok(entries) => entries,
         Err(error) => {
@@ -853,7 +841,8 @@ where
 ///
 /// Returns the canonicalized path so callers can re-validate before deletion (TOCTOU protection).
 pub fn validate_handoff_file_path(path: &Path) -> Result<PathBuf, String> {
-    let handoff_dir = resolve_handoff_dir();
+    // SEC-24: the directory must belong to the current user alone.
+    let handoff_dir = crate::browser_realtime::ensure_handoff_dir()?;
     let handoff_dir_canon = handoff_dir
         .canonicalize()
         .map_err(|e| format!("handoff dir canonicalize failed: {e}"))?;
@@ -1124,16 +1113,8 @@ async fn export_extension_packages(
         .map_err(|e| format!("Could not read extension manifest template: {e}"))?;
     let background_template = fs::read_to_string(source_dir.join("background.js"))
         .map_err(|e| format!("Could not read extension background script: {e}"))?;
-    let shared_files = [
-        "logger.js",
-        "popup.html",
-        "popup.js",
-        "popup.css",
-        "options.html",
-        "options.js",
-        "options.css",
-    ];
-    for file in shared_files {
+    let shared_files = extension_shared_files()?;
+    for file in &shared_files {
         if !source_dir.join(file).exists() {
             return Err(format!("Browser extension source file is missing: {file}"));
         }
@@ -1248,10 +1229,47 @@ pub(crate) async fn integration_status(
     })
 }
 
-async fn validate_handoff(
+/// Outcome of checking a browser handoff before anything is recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandoffDecision {
+    /// The handoff is refused; the message says why.
+    Rejected(String),
+    /// A well-formed handoff to a private target while intranet handoff is
+    /// enabled: the user must authorize this exact URL (normalized here).
+    AuthorizationRequired(String),
+    /// The handoff may create a task for this normalized URL.
+    Accepted(String),
+}
+
+/// SEC-28: the version, action, URL, scheme, engine and credential checks
+/// run before the intranet branch. That branch used to come first and treat
+/// a URL without a host as private, so with intranet handoff enabled a
+/// `magnet:`, `file://` or `user:pass@` URL skipped every check and reached
+/// the new-download dialog over the realtime bridge.
+pub async fn classify_browser_handoff(
     input: &BrowserHandoffInput,
     registry: &EngineRegistry,
     allow_intranet: bool,
+) -> HandoffDecision {
+    let url = match validate_handoff_shape(input, registry) {
+        Ok(url) => url,
+        Err(error) => return HandoffDecision::Rejected(error),
+    };
+    if allow_intranet && is_private_handoff_target(&url).await {
+        return HandoffDecision::AuthorizationRequired(url);
+    }
+    match validate_handoff(input, registry, allow_intranet).await {
+        Ok(url) => HandoffDecision::Accepted(url),
+        Err(error) => HandoffDecision::Rejected(error),
+    }
+}
+
+/// Checks that need no network access: payload version and action, an
+/// http(s) URL a download engine accepts, and no embedded credentials.
+/// Returns the normalized URL.
+fn validate_handoff_shape(
+    input: &BrowserHandoffInput,
+    registry: &EngineRegistry,
 ) -> Result<String, String> {
     if input.version != 1 {
         return Err("Unsupported browser handoff payload version.".to_string());
@@ -1265,6 +1283,24 @@ async fn validate_handoff(
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("Browser handoff only supports HTTP and HTTPS URLs.".to_string());
     }
+    registry.engine_for_uri(parsed.as_str())?;
+    // Reject embedded credentials at the handoff boundary: the handoff JSON is written to
+    // a temp dir and logged, so credentials would leak. Direct UI/clipboard creation is
+    // allowed to extract them because it encrypts and sanitizes — this asymmetry is
+    // intentional, not a gap.
+    if parsed.username() != "" || parsed.password().is_some() {
+        return Err("Browser handoff URLs must not contain embedded credentials.".to_string());
+    }
+    Ok(parsed.to_string())
+}
+
+async fn validate_handoff(
+    input: &BrowserHandoffInput,
+    registry: &EngineRegistry,
+    allow_intranet: bool,
+) -> Result<String, String> {
+    let url = validate_handoff_shape(input, registry)?;
+    let parsed = Url::parse(&url).map_err(|_| "Browser handoff URL is invalid.".to_string())?;
     if !allow_intranet && is_private_or_reserved_url(&parsed) {
         return Err(
             "Browser handoff URL points to a private or reserved address. \
@@ -1296,15 +1332,7 @@ async fn validate_handoff(
             }
         }
     }
-    registry.engine_for_uri(parsed.as_str())?;
-    // Reject embedded credentials at the handoff boundary: the handoff JSON is written to
-    // a temp dir and logged, so credentials would leak. Direct UI/clipboard creation is
-    // allowed to extract them because it encrypts and sanitizes — this asymmetry is
-    // intentional, not a gap.
-    if parsed.username() != "" || parsed.password().is_some() {
-        return Err("Browser handoff URLs must not contain embedded credentials.".to_string());
-    }
-    Ok(parsed.to_string())
+    Ok(url)
 }
 
 async fn is_private_handoff_target(url: &str) -> bool {
@@ -1328,6 +1356,74 @@ pub fn is_private_or_reserved_url(url: &Url) -> bool {
 
 pub fn is_private_ip(ip: &std::net::IpAddr) -> bool {
     crate::download::ssrf::is_private_ip(ip)
+}
+
+/// Headers the app accepts from one handoff.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AcceptedHandoffHeaders {
+    /// Headers stored on a newly created task.
+    pub new_task: Vec<(String, String)>,
+    /// Headers used to refresh a task that failed with `auth_headers_*`
+    /// (FUN-03). A resend is an explicit user action, so this does not also
+    /// require experimental capture to be on.
+    pub recovery: Vec<(String, String)>,
+}
+
+/// SEC-27: the app's own settings decide whether forwarded headers are
+/// accepted. The extension's `headerConsentState: "allowed"` used to be
+/// enough on its own, so a sender could have Cookie headers accepted while
+/// the app showed forwarding as disabled.
+pub fn accepted_handoff_headers(
+    input: &BrowserHandoffInput,
+    settings: &BrowserCaptureSettings,
+) -> AcceptedHandoffHeaders {
+    if !app_allows_header_forwarding(&input.url, settings) {
+        return AcceptedHandoffHeaders::default();
+    }
+    let sanitized = sanitize_forwarded_headers(input.forwarded_headers.as_deref());
+    AcceptedHandoffHeaders {
+        new_task: if settings.experimental_capture_enabled {
+            sanitized.clone()
+        } else {
+            Vec::new()
+        },
+        recovery: sanitized,
+    }
+}
+
+/// SEC-27: the app-side twin of the extension's `headerForwardingDecision`
+/// (`capture-policy.js`): the first site rule matching the host decides when
+/// it sets `forwardHeaders`; otherwise the global mode must be `Enabled`.
+/// `Ask` never forwards (FUN-14).
+pub fn app_allows_header_forwarding(url: &str, settings: &BrowserCaptureSettings) -> bool {
+    let host = Url::parse(url.trim())
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase));
+    let rule = host.as_deref().and_then(|host| {
+        settings
+            .site_rules
+            .iter()
+            .find(|rule| site_rule_matches(&rule.host_pattern, rule.include_subdomains, host))
+    });
+    if let Some(forward) = rule.and_then(|rule| rule.forward_headers) {
+        return forward;
+    }
+    matches!(
+        settings.forward_headers_mode,
+        BrowserForwardHeadersMode::Enabled
+    )
+}
+
+/// Same matching as `matchingRule` in `capture-policy.js`.
+fn site_rule_matches(pattern: &str, include_subdomains: bool, host: &str) -> bool {
+    let pattern = pattern.trim().to_ascii_lowercase();
+    if pattern.is_empty() {
+        return false;
+    }
+    if let Some(root) = pattern.strip_prefix("*.") {
+        return host == root || host.ends_with(&format!(".{root}"));
+    }
+    host == pattern || (include_subdomains && host.ends_with(&format!(".{pattern}")))
 }
 
 fn sanitize_forwarded_headers(headers: Option<&[BrowserForwardedHeader]>) -> Vec<(String, String)> {
@@ -1444,6 +1540,25 @@ fn extension_manifest(
     serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())
 }
 
+/// FUN-56: every file an extension package carries besides the generated
+/// `manifest.json` and `background.js`. `scripts/build-browser-extensions.mjs`
+/// reads the same list; the in-app export used to keep its own copy, which
+/// missed `capture-policy.js`, so the exported service worker failed its
+/// `importScripts` and the extension would not load.
+const EXTENSION_PACKAGE_FILES: &str =
+    include_str!("../../../browser/extension-core/package-files.json");
+
+fn extension_shared_files() -> Result<Vec<String>, String> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PackageFiles {
+        shared_files: Vec<String>,
+    }
+    serde_json::from_str::<PackageFiles>(EXTENSION_PACKAGE_FILES)
+        .map(|files| files.shared_files)
+        .map_err(|e| format!("Browser extension file list is invalid: {e}"))
+}
+
 fn extension_background(template: &str, browser_kind: &str, experimental: bool) -> String {
     template
         .replace("__VIBE_BROWSER_KIND__", browser_kind)
@@ -1486,7 +1601,7 @@ fn write_extension_package(
     source_dir: &Path,
     manifest: &str,
     background: &str,
-    shared_files: &[&str],
+    shared_files: &[String],
 ) -> Result<(), String> {
     let file = File::create(package_path)
         .map_err(|e| format!("Could not create extension package: {e}"))?;
@@ -1505,7 +1620,7 @@ fn write_extension_package(
         .map_err(|e| format!("Could not write extension background script: {e}"))?;
 
     for file_name in shared_files {
-        zip.start_file(*file_name, options)
+        zip.start_file(file_name.as_str(), options)
             .map_err(|e| format!("Could not add extension file {file_name}: {e}"))?;
         let mut file = File::open(source_dir.join(file_name))
             .map_err(|e| format!("Could not read extension file {file_name}: {e}"))?;
@@ -2086,6 +2201,72 @@ mod tests {
         ));
         fs::create_dir_all(&path).expect("create fixture directory");
         path
+    }
+
+    /// Every quoted value that follows `marker` in `text`, e.g. the targets
+    /// of `importScripts("…")` or `src="…"`.
+    fn quoted_after(text: &str, marker: &str) -> Vec<String> {
+        text.match_indices(marker)
+            .filter_map(|(index, _)| {
+                let rest = &text[index + marker.len()..];
+                let rest = rest.strip_prefix('"')?;
+                rest.split_once('"').map(|(value, _)| value.to_string())
+            })
+            .collect()
+    }
+
+    /// FUN-56: the in-app export must carry every file the extension loads:
+    /// `importScripts` targets in the service worker, scripts and styles in
+    /// the HTML pages, and the pages the manifest names.
+    #[test]
+    fn fun56_exported_package_contains_every_file_the_extension_loads() {
+        let core = Path::new(env!("CARGO_MANIFEST_DIR")).join("../browser/extension-core");
+        let source = core.join("src");
+        let background = fs::read_to_string(source.join("background.js")).expect("background");
+        let manifest: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(core.join("manifest.template.json")).expect("manifest"),
+        )
+        .expect("manifest json");
+
+        let mut loaded = quoted_after(&background, "importScripts(");
+        assert!(
+            loaded.iter().any(|file| file == "capture-policy.js"),
+            "the service worker loads capture-policy.js: {loaded:?}"
+        );
+        for page in [
+            manifest["action"]["default_popup"].as_str(),
+            manifest["options_ui"]["page"].as_str(),
+        ] {
+            let page = page.expect("manifest names its pages").to_string();
+            let html = fs::read_to_string(source.join(&page)).expect("page");
+            loaded.extend(quoted_after(&html, "src="));
+            loaded.extend(quoted_after(&html, "href="));
+            loaded.push(page);
+        }
+
+        let dir = temp_fixture_dir();
+        let package = dir.join("extension.zip");
+        write_extension_package(
+            &package,
+            &source,
+            "{}",
+            &background,
+            &extension_shared_files().expect("file list"),
+        )
+        .expect("write package");
+        let archive = zip::ZipArchive::new(File::open(&package).expect("open package"))
+            .expect("read package");
+        let entries = archive
+            .file_names()
+            .map(|name| name.expect("entry name").to_string())
+            .collect::<Vec<_>>();
+        for file in &loaded {
+            assert!(
+                entries.contains(file),
+                "exported package is missing {file}; entries: {entries:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

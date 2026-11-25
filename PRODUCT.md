@@ -61,7 +61,6 @@ Speed and protocol breadth are real, but they come second. Dynamic connections a
   - Needs you
   - Recovery Center
   - Queue Center
-  - Attention Center
   - Storage & Cleanup Center
   - Backup & Migration Center
   - Integrity Passport

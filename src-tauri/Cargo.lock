@@ -8298,6 +8298,7 @@ dependencies = [
  "hex",
  "hickory-resolver",
  "hls_m3u8",
+ "hmac 0.13.0",
  "image",
  "keyring",
  "libc",

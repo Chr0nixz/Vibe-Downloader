@@ -174,12 +174,16 @@ impl Scheduler {
 
     /// Delayed scheduling entry point (formerly the schedule branch of spawn_schedule_queued_tasks_after).
     pub async fn schedule_retry_after_wakeup(self: Arc<Self>, app: AppHandle, pool: SqlitePool) {
+        // ARC-70: set once a dispatch ran for a deadline that had already
+        // passed; cleared by a retry-schedule change or an empty retry queue.
+        let mut overdue_dispatched = false;
         loop {
-            if app.try_state::<crate::AppState>().is_some_and(|state| {
-                state
-                    .quit_requested
-                    .load(std::sync::atomic::Ordering::SeqCst)
-            }) {
+            // ARC-72: a revocable restart drain must not end the watcher;
+            // dispatch itself refuses to start work while it is pending.
+            if app
+                .try_state::<crate::AppState>()
+                .is_some_and(|state| state.lifecycle.exit_committed())
+            {
                 return;
             }
 
@@ -202,22 +206,34 @@ impl Scheduler {
                     })
             });
 
-            match delay {
-                Some(delay) => {
+            match retry_wakeup(delay, overdue_dispatched) {
+                RetryWakeup::DispatchAfter(delay) => {
                     tokio::select! {
                         _ = changed => {}
                         _ = tokio::time::sleep(delay) => {
                             self.clone().dispatch(app.clone(), pool.clone()).await;
+                            overdue_dispatched = true;
                         }
                     }
                 }
-                None => {
+                RetryWakeup::WaitBlocked(poll) => {
+                    // A freed slot or host, a window change and new retry rows
+                    // all notify `changed`; the poll bounds anything missed.
+                    tokio::select! {
+                        _ = changed => overdue_dispatched = false,
+                        _ = tokio::time::sleep(poll) => {
+                            self.clone().dispatch(app.clone(), pool.clone()).await;
+                        }
+                    }
+                }
+                RetryWakeup::Idle(poll) => {
+                    overdue_dispatched = false;
                     // A short idle poll covers rows inserted by an older
                     // command path that predates the Notify call, while the
                     // notification keeps normal changes immediate.
                     tokio::select! {
                         _ = changed => {}
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                        _ = tokio::time::sleep(poll) => {}
                     }
                 }
             }
@@ -351,7 +367,16 @@ impl Scheduler {
                     // all error paths (Conflict at the transition_task match,
                     // non-Conflict at the same match). Do NOT increment
                     // active_count — the task is not consuming a slot.
-                    handle_start_failure(Some(&app), &pool, &task_id, error).await;
+                    if handle_start_failure(Some(&app), &pool, &task_id, error).await {
+                        // ARC-75: a start that failed before any supervisor
+                        // existed still failed this batch. Joining the round
+                        // keeps a later drain from treating the batch as clean;
+                        // the decision itself is left to that drain so the
+                        // completion action never runs under the scheduler lock.
+                        let mut round = lock_round(&self.completion_round);
+                        round.record_start();
+                        round.record_failure(&task_id);
+                    }
                 }
             }
         }
@@ -539,23 +564,15 @@ impl Scheduler {
                 Err(error) => {
                     // Atomic slot release: drop pending control before any
                     // failure transition so host/active counts cannot leak.
-                    let canceled = task_cancel_token.is_cancelled();
-                    converge_download_outcome(
-                        &downloads_map,
-                        &scheduler.request_headers,
-                        &scheduler.task_runtime_locks,
-                        Some(&task_app),
-                        &task_pool,
-                        &task_id,
-                        canceled,
-                        Err(error),
-                    )
-                    .await;
-                    scheduler.notify_retry_schedule_changed();
-                    scheduler.task_runtime_locks.evict(&task_id).await;
                     scheduler
-                        .clone()
-                        .spawn_dispatch(task_app.clone(), task_pool.clone());
+                        .settle_early_supervisor_exit(
+                            Some(&task_app),
+                            &task_pool,
+                            &task_id,
+                            task_cancel_token.is_cancelled(),
+                            error,
+                        )
+                        .await;
                     return;
                 }
             };
@@ -563,22 +580,15 @@ impl Scheduler {
             let engine = match task_engine_registry.engine_for_task(&task) {
                 Ok(engine) => engine,
                 Err(error) => {
-                    converge_download_outcome(
-                        &downloads_map,
-                        &scheduler.request_headers,
-                        &scheduler.task_runtime_locks,
-                        Some(&task_app),
-                        &task_pool,
-                        &task_id,
-                        task_cancel_token.is_cancelled(),
-                        Err(error),
-                    )
-                    .await;
-                    scheduler.notify_retry_schedule_changed();
-                    scheduler.task_runtime_locks.evict(&task_id).await;
                     scheduler
-                        .clone()
-                        .spawn_dispatch(task_app.clone(), task_pool.clone());
+                        .settle_early_supervisor_exit(
+                            Some(&task_app),
+                            &task_pool,
+                            &task_id,
+                            task_cancel_token.is_cancelled(),
+                            error,
+                        )
+                        .await;
                     return;
                 }
             };
@@ -727,6 +737,48 @@ impl Scheduler {
         // to exceed host_limit by 1 rather than starving it. host_limit is a soft target,
         // not a hard cap.
         planned.min(host_limit.saturating_sub(host_used)).max(1)
+    }
+
+    /// Shared tail for a supervisor that exits before its engine runs (resume
+    /// preparation or engine lookup failed).
+    ///
+    /// ARC-75: these exits are failures of the current completion round like
+    /// an engine error. Record the failure before convergence releases the slot
+    /// (the ARC-58 ordering), converge, then let this drain decide the round;
+    /// a user cancel neither counts as a failure nor decides.
+    ///
+    /// Production passes `Some(app)`; headless tests pass `None`, which skips
+    /// the emits, the round decision and the follow-up dispatch (ARC-40
+    /// pattern).
+    async fn settle_early_supervisor_exit(
+        self: &Arc<Self>,
+        app: Option<&AppHandle>,
+        pool: &SqlitePool,
+        task_id: &str,
+        canceled: bool,
+        error: String,
+    ) {
+        if !canceled {
+            lock_round(&self.completion_round).record_failure(task_id);
+        }
+        converge_download_outcome(
+            &self.downloads,
+            &self.request_headers,
+            &self.task_runtime_locks,
+            app,
+            pool,
+            task_id,
+            canceled,
+            Err(error),
+        )
+        .await;
+        self.notify_retry_schedule_changed();
+        self.task_runtime_locks.evict(task_id).await;
+        let Some(app) = app else { return };
+        if !canceled {
+            self.maybe_emit_completion_action(app, pool).await;
+        }
+        self.clone().spawn_dispatch(app.clone(), pool.clone());
     }
 
     /// Asynchronously trigger scheduling (formerly spawn_schedule_queued_tasks).
@@ -1023,22 +1075,28 @@ async fn mark_queued_start_failed(
 /// task: a still-Queued row is failed via the queued matcher; any other state
 /// only gets a progress snapshot (its transition already happened elsewhere);
 /// `app: None` (headless tests) skips every emit.
+///
+/// Returns `true` when the still-Queued row was failed here, so the caller can
+/// count it in the completion round (ARC-75).
 async fn handle_start_failure(
     app: Option<&AppHandle>,
     pool: &SqlitePool,
     task_id: &str,
     error: String,
-) {
+) -> bool {
     match db::get_task_record(pool, task_id).await {
         Ok(Some(current)) if current.status == TaskStatus::Queued => {
             mark_queued_start_failed(app, pool, task_id, error).await;
+            true
         }
         Ok(Some(current)) => {
-            let Some(app) = app else { return };
-            emit_task_progress_snapshot(app, &current);
-            emit_task_updated_record(app, pool, &current).await;
+            if let Some(app) = app {
+                emit_task_progress_snapshot(app, &current);
+                emit_task_updated_record(app, pool, &current).await;
+            }
+            false
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -1064,14 +1122,43 @@ pub(crate) async fn should_emit_completion_action(
     if !downloads.lock().await.is_empty() {
         return false;
     }
-    if db::list_queued_task_records(pool, 1)
-        .await
-        .map(|tasks| !tasks.is_empty())
-        .unwrap_or(true)
-    {
+    // ARC-69: count queued rows waiting for an automatic retry too; the
+    // dispatch query hides them until their deadline passes.
+    if db::has_queued_task(pool).await.unwrap_or(true) {
         return false;
     }
     matches!(db::any_completed_task_hash_pending(pool).await, Ok(false))
+}
+
+/// Fallback poll of the retry watcher while nothing it waits for can notify.
+const RETRY_WATCHER_POLL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What the retry watcher does next.
+#[derive(Debug, PartialEq, Eq)]
+enum RetryWakeup {
+    /// Sleep until the earliest retry deadline, then dispatch.
+    DispatchAfter(std::time::Duration),
+    /// The earliest deadline already passed and the dispatch made for it could
+    /// not start the task: active slots, the host limit or the download window
+    /// are full. Wait for a change instead of re-dispatching immediately.
+    WaitBlocked(std::time::Duration),
+    /// No queued task is waiting for a retry deadline.
+    Idle(std::time::Duration),
+}
+
+/// ARC-70: an overdue deadline yields a zero delay. Re-dispatching on every
+/// zero delay spun the watcher (a query, a settings read and a scheduler-lock
+/// acquisition per iteration) for as long as the task stayed blocked, which a
+/// closed download window can make hours. One dispatch per overdue deadline is
+/// enough; afterwards only a change or the fallback poll dispatches again.
+fn retry_wakeup(next_delay: Option<std::time::Duration>, overdue_dispatched: bool) -> RetryWakeup {
+    match next_delay {
+        Some(delay) if delay.is_zero() && overdue_dispatched => {
+            RetryWakeup::WaitBlocked(RETRY_WATCHER_POLL)
+        }
+        Some(delay) => RetryWakeup::DispatchAfter(delay),
+        None => RetryWakeup::Idle(RETRY_WATCHER_POLL),
+    }
 }
 
 /// Supervisor convergence shared by every engine outcome (panic, error,
@@ -1103,25 +1190,28 @@ pub(crate) async fn converge_download_outcome(
 ) {
     // ARC-62: a timed-out user stop retains the slot. Converge to Paused when
     // the engine eventually drains, even though that command already returned.
+    // ARC-68: this also runs before a command that is still waiting on the
+    // drain sees the handle finish, so it records the complete pause (event
+    // and segment reset); `pause_task` then treats the already-paused task as
+    // success instead of requesting an illegal Paused -> Paused transition.
     if canceled {
         if let Ok(Some(task)) = db::get_task_record(pool, task_id).await {
             if matches!(task.status, TaskStatus::Downloading | TaskStatus::Retrying) {
-                let _ = db::update_task_status(
-                    pool,
-                    task_id,
-                    TaskStatus::Paused,
-                    Some(task.status),
-                    0,
-                    0,
-                    Some("Paused"),
-                    None,
-                )
-                .await;
-                if let Some(app) = app {
-                    if let Ok(Some(task)) = db::get_task_record(pool, task_id).await {
-                        emit_task_progress_snapshot(app, &task);
-                        emit_task_updated_record(app, pool, &task).await;
+                let target = app.cloned();
+                match crate::state_machine::transition_task_to_paused(&target, pool, task_id).await
+                {
+                    Ok(paused) => {
+                        if let Some(app) = app {
+                            emit_task_progress_snapshot(app, &paused);
+                        }
                     }
+                    // A concurrent user command already moved the task on;
+                    // its own transition owns the final state.
+                    Err(error) => tracing::debug!(
+                        task_id = %task_id,
+                        error = %error,
+                        "cancellation convergence left the task state unchanged"
+                    ),
                 }
             }
         }
@@ -1699,7 +1789,9 @@ mod convergence_tests {
             )
             .await
             {
-                Err(error) => super::handle_start_failure(None, &pool, &task.id, error).await,
+                Err(error) => {
+                    super::handle_start_failure(None, &pool, &task.id, error).await;
+                }
                 Ok(_) => {
                     db::update_task_status(
                         &pool,
@@ -2041,5 +2133,461 @@ mod convergence_tests {
             CompletionAction::LockScreen,
             2
         ));
+    }
+
+    /// A supervisor stand-in that runs the real convergence body: it waits for
+    /// cancellation, optionally until `release` fires (to outlast the drain
+    /// grace), then converges exactly like the production supervisor.
+    async fn spawn_converging_supervisor(
+        pool: &sqlx::SqlitePool,
+        downloads: &Arc<Mutex<HashMap<String, DownloadControl>>>,
+        request_headers: &TaskRequestHeaders,
+        task_id: &str,
+        release: Option<Arc<tokio::sync::Notify>>,
+    ) {
+        let control = control("pause-host");
+        let token = control.cancel_token.clone();
+        downloads.lock().await.insert(task_id.to_string(), control);
+        let (pool, downloads_map, headers, id) = (
+            pool.clone(),
+            downloads.clone(),
+            request_headers.clone(),
+            task_id.to_string(),
+        );
+        let handle = tokio::spawn(async move {
+            token.cancelled().await;
+            if let Some(release) = release {
+                release.notified().await;
+            }
+            converge_download_outcome(
+                &downloads_map,
+                &headers,
+                &Arc::new(TaskRuntimeLocks::default()),
+                None,
+                &pool,
+                &id,
+                token.is_cancelled(),
+                Err("Download canceled.".to_string()),
+            )
+            .await;
+        });
+        downloads
+            .lock()
+            .await
+            .get_mut(task_id)
+            .expect("control registered")
+            .handle = Some(handle);
+    }
+
+    async fn insert_downloading_task_with_segments(pool: &sqlx::SqlitePool, id: &str) {
+        let task = task_record(id, TaskStatus::Downloading);
+        db::insert_task_record(pool, &task).await.expect("insert");
+        db::ensure_task_segments(pool, &task)
+            .await
+            .expect("segments");
+        db::update_segments_status_for_task(
+            pool,
+            id,
+            crate::models::SegmentStatus::Downloading,
+            None,
+        )
+        .await
+        .expect("mark segments downloading");
+    }
+
+    async fn paused_event_count(pool: &sqlx::SqlitePool, id: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM task_events WHERE task_id = ? AND event_type = 'paused'",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("count paused events")
+    }
+
+    async fn assert_recorded_pause(pool: &sqlx::SqlitePool, id: &str) {
+        let stored = db::get_task_record(pool, id)
+            .await
+            .expect("query")
+            .expect("task exists");
+        assert_eq!(stored.status, TaskStatus::Paused);
+        assert_eq!(
+            paused_event_count(pool, id).await,
+            1,
+            "the pause is recorded exactly once"
+        );
+        let segments = db::list_segment_records(pool, id).await.expect("segments");
+        assert!(!segments.is_empty());
+        assert!(
+            segments
+                .iter()
+                .all(|segment| segment.status == crate::models::SegmentStatus::Pending),
+            "paused work units are reset to Pending"
+        );
+    }
+
+    /// ARC-78: an SFTP resume whose temp file was deleted or truncated must be
+    /// blocked before the engine reopens it without truncation and publishes
+    /// zero-filled ranges as a completed file.
+    #[tokio::test]
+    async fn arc78_sftp_resume_requires_an_intact_temp_file() {
+        let pool = test_pool("arc78-sftp").await;
+        let registry = EngineRegistry::new().expect("engine registry");
+        let dir = std::env::temp_dir().join(format!(
+            "vibe-arc78-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let temp_path = dir.join("file.bin.part");
+        let mut task = task_record("task-arc78", TaskStatus::Queued);
+        task.url = "sftp://sftp.invalid/file.bin".to_string();
+        task.protocol = "sftp".to_string();
+        task.source_key = "sftp.invalid".to_string();
+        task.total_size = 1_000;
+        task.downloaded_bytes = 400;
+        task.supports_resume = true;
+        task.supports_parallel = true;
+        task.temp_path = Some(temp_path.to_string_lossy().to_string());
+        task.final_path = Some(dir.join("file.bin").to_string_lossy().to_string());
+        db::insert_task_record(&pool, &task).await.expect("insert");
+        db::ensure_task_segments(&pool, &task)
+            .await
+            .expect("segments");
+        sqlx::query(
+            "UPDATE task_work_units SET downloaded_until = range_start + 400 \
+             WHERE task_id = ? AND range_start = 0",
+        )
+        .bind(&task.id)
+        .execute(&pool)
+        .await
+        .expect("record progress");
+        let no_app = None::<tauri::AppHandle>;
+        let prepare = |task: TaskRecord| {
+            let (pool, registry, no_app) = (&pool, &registry, &no_app);
+            async move {
+                crate::commands::tasks::prepare_task_for_download(no_app, pool, registry, task, &[])
+                    .await
+            }
+        };
+        let requeue = || async {
+            sqlx::query("UPDATE tasks SET status = 'queued' WHERE id = ?")
+                .bind("task-arc78")
+                .execute(&pool)
+                .await
+                .expect("requeue");
+            db::get_task_record(&pool, "task-arc78")
+                .await
+                .expect("query")
+                .expect("task")
+        };
+
+        let missing = prepare(task.clone())
+            .await
+            .expect_err("a missing temp file blocks the resume");
+        assert!(missing.contains("temp_file_missing"), "got: {missing}");
+        assert_eq!(
+            db::get_task_record(&pool, &task.id)
+                .await
+                .expect("query")
+                .expect("task")
+                .status,
+            TaskStatus::Failed
+        );
+
+        std::fs::write(&temp_path, vec![7_u8; 100]).expect("truncated temp");
+        let truncated = prepare(requeue().await)
+            .await
+            .expect_err("a truncated temp file blocks the resume");
+        assert!(
+            truncated.contains("temp_file_smaller_than_progress"),
+            "got: {truncated}"
+        );
+
+        sqlx::query(
+            "UPDATE task_work_units SET status = 'pending', downloaded_until = range_start + 400 \
+             WHERE task_id = ?",
+        )
+        .bind(&task.id)
+        .execute(&pool)
+        .await
+        .expect("restore progress");
+        std::fs::write(&temp_path, vec![7_u8; 400]).expect("intact temp");
+        let resumed = prepare(requeue().await)
+            .await
+            .expect("an intact temp file resumes");
+        assert_eq!(resumed.protocol, "sftp");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ARC-70: an overdue retry deadline is dispatched once; while the task
+    /// stays blocked the watcher waits instead of spinning on zero delays.
+    #[test]
+    fn arc70_overdue_retry_deadline_dispatches_once_then_waits() {
+        use super::{retry_wakeup, RetryWakeup, RETRY_WATCHER_POLL};
+        use std::time::Duration;
+        let soon = Duration::from_millis(250);
+        assert_eq!(
+            retry_wakeup(Some(soon), false),
+            RetryWakeup::DispatchAfter(soon)
+        );
+        assert_eq!(
+            retry_wakeup(Some(soon), true),
+            RetryWakeup::DispatchAfter(soon)
+        );
+        assert_eq!(
+            retry_wakeup(Some(Duration::ZERO), false),
+            RetryWakeup::DispatchAfter(Duration::ZERO),
+            "the first sight of an overdue deadline dispatches immediately"
+        );
+        assert_eq!(
+            retry_wakeup(Some(Duration::ZERO), true),
+            RetryWakeup::WaitBlocked(RETRY_WATCHER_POLL),
+            "an overdue deadline that survived its dispatch must not spin"
+        );
+        assert!(!RETRY_WATCHER_POLL.is_zero());
+        assert_eq!(
+            retry_wakeup(None, true),
+            RetryWakeup::Idle(RETRY_WATCHER_POLL)
+        );
+    }
+
+    /// ARC-69: the last task of a batch hit a transient error and is queued
+    /// behind an automatic retry deadline. The dispatch query hides it, but
+    /// the batch is not finished and the completion action must wait.
+    #[tokio::test]
+    async fn arc69_retry_pending_task_holds_completion_action() {
+        let pool = test_pool("arc69-retry-wait").await;
+        let task = task_record("task-arc69", TaskStatus::Queued);
+        db::insert_task_record(&pool, &task).await.expect("insert");
+        sqlx::query("UPDATE tasks SET retry_after_at = '2999-01-01T00:00:00.000Z' WHERE id = ?")
+            .bind(&task.id)
+            .execute(&pool)
+            .await
+            .expect("schedule retry deadline");
+        assert!(
+            db::list_queued_task_records(&pool, 1)
+                .await
+                .expect("queued")
+                .is_empty(),
+            "precondition: dispatch does not see the retry-pending row yet"
+        );
+
+        let downloads: Arc<Mutex<HashMap<String, DownloadControl>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        assert!(
+            !super::should_emit_completion_action(&downloads, &pool).await,
+            "a retry-pending task keeps the batch alive"
+        );
+
+        sqlx::query("UPDATE tasks SET status = 'completed', retry_after_at = NULL WHERE id = ?")
+            .bind(&task.id)
+            .execute(&pool)
+            .await
+            .expect("retry completed");
+        assert!(super::should_emit_completion_action(&downloads, &pool).await);
+    }
+
+    fn scheduler_with(downloads: Arc<Mutex<HashMap<String, DownloadControl>>>) -> Arc<Scheduler> {
+        Arc::new(Scheduler::new(
+            downloads,
+            Arc::new(Mutex::new(HashMap::new())),
+            GlobalSpeedLimiter::disabled(),
+            Arc::new(EngineRegistry::new().expect("engine registry")),
+            Arc::new(TaskRuntimeLocks::default()),
+        ))
+    }
+
+    /// ARC-75: a supervisor that fails before its engine runs (resume
+    /// preparation, engine lookup) fails the completion round like an engine
+    /// error, so `completion_include_failures = false` holds a destructive
+    /// action that a later task's drain would otherwise fire. A user cancel
+    /// on the same path is not a failure.
+    #[tokio::test]
+    async fn arc75_early_supervisor_exit_counts_in_completion_round() {
+        let pool = test_pool("arc75-early-exit").await;
+        let failed = task_record("task-arc75-failed", TaskStatus::Downloading);
+        db::insert_task_record(&pool, &failed)
+            .await
+            .expect("insert");
+        let downloads: Arc<Mutex<HashMap<String, DownloadControl>>> = Arc::new(Mutex::new(
+            HashMap::from([(failed.id.clone(), control("arc75-host"))]),
+        ));
+        let scheduler = scheduler_with(downloads.clone());
+
+        super::lock_round(&scheduler.completion_round).record_start();
+        scheduler
+            .settle_early_supervisor_exit(
+                None,
+                &pool,
+                &failed.id,
+                false,
+                "resume preparation failed".to_string(),
+            )
+            .await;
+        assert!(downloads.lock().await.is_empty(), "slot released");
+        assert_eq!(
+            db::get_task_record(&pool, &failed.id)
+                .await
+                .expect("query")
+                .expect("task")
+                .status,
+            TaskStatus::Failed
+        );
+        assert_eq!(
+            super::decide_completion_round(&scheduler.completion_round, &pool).await,
+            Some(true),
+            "the early failure is part of the round"
+        );
+
+        let canceled = task_record("task-arc75-canceled", TaskStatus::Downloading);
+        db::insert_task_record(&pool, &canceled)
+            .await
+            .expect("insert");
+        sqlx::query("DELETE FROM tasks WHERE id = ?")
+            .bind(&failed.id)
+            .execute(&pool)
+            .await
+            .expect("resolve the earlier failure");
+        downloads
+            .lock()
+            .await
+            .insert(canceled.id.clone(), control("arc75-host"));
+        super::lock_round(&scheduler.completion_round).record_start();
+        scheduler
+            .settle_early_supervisor_exit(
+                None,
+                &pool,
+                &canceled.id,
+                true,
+                "Download canceled.".to_string(),
+            )
+            .await;
+        assert_eq!(
+            super::decide_completion_round(&scheduler.completion_round, &pool).await,
+            Some(false),
+            "a user cancel is not a batch failure"
+        );
+    }
+
+    /// ARC-75: the dispatch-level start failure reports whether it failed the
+    /// queued row, so dispatch can count it in the round.
+    #[tokio::test]
+    async fn arc75_start_failure_reports_whether_it_failed_the_queued_row() {
+        let pool = test_pool("arc75-start-failure").await;
+        let queued = task_record("task-arc75-queued", TaskStatus::Queued);
+        db::insert_task_record(&pool, &queued)
+            .await
+            .expect("insert");
+        assert!(super::handle_start_failure(None, &pool, &queued.id, "boom".to_string()).await);
+        assert_eq!(
+            db::get_task_record(&pool, &queued.id)
+                .await
+                .expect("query")
+                .expect("task")
+                .status,
+            TaskStatus::Failed
+        );
+        let done = task_record("task-arc75-done", TaskStatus::Completed);
+        db::insert_task_record(&pool, &done).await.expect("insert");
+        assert!(!super::handle_start_failure(None, &pool, &done.id, "boom".to_string()).await);
+    }
+
+    /// ARC-68: the normal pause — the engine stops inside the grace period and
+    /// the real convergence writes Paused before the drained handle resolves.
+    /// The command used to request Paused -> Paused and fail.
+    #[tokio::test]
+    async fn arc68_pause_succeeds_when_supervisor_converges_inside_grace() {
+        let pool = test_pool("arc68-pause").await;
+        let id = "task-arc68-pause";
+        insert_downloading_task_with_segments(&pool, id).await;
+        let downloads: Arc<Mutex<HashMap<String, DownloadControl>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let request_headers: TaskRequestHeaders = Arc::new(Mutex::new(HashMap::new()));
+        spawn_converging_supervisor(&pool, &downloads, &request_headers, id, None).await;
+
+        crate::commands::tasks::pause_task_locked(
+            &None::<tauri::AppHandle>,
+            &pool,
+            &downloads,
+            &request_headers,
+            id,
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect("a pause the engine honours inside the grace period succeeds");
+
+        assert!(downloads.lock().await.is_empty(), "slot released");
+        assert_recorded_pause(&pool, id).await;
+
+        // Pausing the already-paused task again is an idempotent success.
+        crate::commands::tasks::pause_task_locked(
+            &None::<tauri::AppHandle>,
+            &pool,
+            &downloads,
+            &request_headers,
+            id,
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect("repeat pause");
+        assert_eq!(paused_event_count(&pool, id).await, 1);
+    }
+
+    /// ARC-68 + ARC-62: a stop that outlasts the grace period returns
+    /// "stop pending"; the late convergence still records the full pause.
+    #[tokio::test]
+    async fn arc68_late_convergence_records_event_and_resets_segments() {
+        let pool = test_pool("arc68-late").await;
+        let id = "task-arc68-late";
+        insert_downloading_task_with_segments(&pool, id).await;
+        let downloads: Arc<Mutex<HashMap<String, DownloadControl>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let request_headers: TaskRequestHeaders = Arc::new(Mutex::new(HashMap::new()));
+        let release = Arc::new(tokio::sync::Notify::new());
+        spawn_converging_supervisor(
+            &pool,
+            &downloads,
+            &request_headers,
+            id,
+            Some(release.clone()),
+        )
+        .await;
+
+        let error = crate::commands::tasks::pause_task_locked(
+            &None::<tauri::AppHandle>,
+            &pool,
+            &downloads,
+            &request_headers,
+            id,
+            std::time::Duration::from_millis(50),
+        )
+        .await
+        .expect_err("a stop that outlasts the grace period is still pending");
+        assert!(error.contains("task_stop_pending"), "got: {error}");
+        assert_eq!(
+            db::get_task_record(&pool, id)
+                .await
+                .expect("query")
+                .expect("task")
+                .status,
+            TaskStatus::Downloading,
+            "the worker still owns the task while the stop is pending"
+        );
+
+        release.notify_one();
+        let handle = downloads
+            .lock()
+            .await
+            .get_mut(id)
+            .and_then(|control| control.handle.take())
+            .expect("the pending handle stays with the control");
+        tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("supervisor converges")
+            .expect("supervisor task");
+        assert_recorded_pause(&pool, id).await;
     }
 }

@@ -130,8 +130,7 @@ describe("recoveryConcern", () => {
   });
 
   it("classifies restart-class codes by concern even without a failure category", () => {
-    // These used to fall through to the catch-all ("Internal errors") while the
-    // Attention Center filed the same task under "Source".
+    // These used to fall through to the catch-all ("Internal errors").
     expect(recoveryConcern(makeTask({ id: "a", errorCode: "remote_changed", recoveryActions: ["restart"] }))).toBe(
       "remoteChanged",
     );
@@ -146,8 +145,8 @@ describe("recoveryConcern", () => {
   });
 
   it("files a save-path conflict with disk and save path, not the catch-all", () => {
-    // The backend categorises the conflict as "other"; the Attention Center
-    // used to call it "Storage" and now shares this taxonomy.
+    // The backend categorises the conflict as "other"; the fix is another name
+    // or folder, so it belongs with the disk concern.
     const task = makeTask({
       id: "a",
       status: "needs_attention",

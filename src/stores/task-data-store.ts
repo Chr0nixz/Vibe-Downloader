@@ -8,8 +8,10 @@ import { useSpeedHistoryStore } from "./speed-history-store";
 import {
   buildTaskCursorInput,
   buildTaskPageInput,
+  compareTasks,
   effectiveListQueryMembership,
   failureKind,
+  statusGroupPlaceChanged,
   taskMatchesListQuery,
 } from "./task-query";
 import { useTaskUIStore } from "./task-ui-store";
@@ -256,6 +258,13 @@ function viewFromIds(taskById: Record<string, Task>, taskIds: string[]): Task[] 
   return taskIds.map((id) => taskById[id]).filter((task): task is Task => Boolean(task));
 }
 
+/** The status-group order is the only one the client can apply itself: it reads
+ * nothing the loaded rows do not carry. The Queue view always sorts by queue order. */
+function sortsByStatusGroup(): boolean {
+  const ui = useTaskUIStore.getState();
+  return ui.sortKey === "status" && ui.nav !== "queue";
+}
+
 function currentMembershipSnapshot() {
   const ui = useTaskUIStore.getState();
   return effectiveListQueryMembership(ui.nav, ui.search, ui.filters);
@@ -314,6 +323,14 @@ function applyProgressToTask(task: Task, payload: TaskProgressPayload): Task {
     speedBps,
     connectionCount: payload.connectionCount,
     status: payload.status,
+    // Progress payloads carry no completion time, but the status-group order
+    // reads it. The task_updated that follows brings the stored value.
+    completedAt:
+      payload.status === "completed"
+        ? (task.completedAt ?? new Date().toISOString())
+        : task.status === "completed"
+          ? null
+          : task.completedAt,
     // ARC-13: progress ticks must not rewrite files[]. Per-file bytes come from
     // task_updated (after engine file_progress sync), not the aggregate payload.
   };
@@ -356,6 +373,9 @@ interface TaskDataStore {
   error: string | null;
   /** ARC-08: bumped when membership/sort requires a safe full list reload. */
   viewReloadToken: number;
+  /** A loaded row changed status group. Applied by settleListOrder rather than at
+   * once, so TaskList can hold the order while the pointer is over the list. */
+  listOrderStale: boolean;
   /**
    * PERF-03 / WCAG 4.1.3: bumped only when a task status changes so live-region
    * subscribers can announce without scanning the full loaded list on progress ticks.
@@ -384,6 +404,10 @@ interface TaskDataStore {
   setError: (error: string | null) => void;
   recalculateTaskStats: () => void;
   requestViewReload: () => void;
+  /** Re-order the loaded rows in place. Unlike a reload, this keeps every loaded
+   * page and the scroll offset. A row that now belongs past the loaded pages stays
+   * at the end of them until the next reload. */
+  settleListOrder: () => void;
   /** Drop cached entities after a confirmed hard delete so deleted tasks do
    * not linger in `taskById` until the next page load. */
   evictTasks: (ids: readonly string[]) => void;
@@ -413,10 +437,25 @@ export const useTaskDataStore = create<TaskDataStore>((set, get) => ({
   loading: true,
   error: null,
   viewReloadToken: 0,
+  listOrderStale: false,
   statusAnnounceEpoch: 0,
   lastStatusTransitions: [],
 
   requestViewReload: () => set((state) => ({ viewReloadToken: state.viewReloadToken + 1 })),
+
+  settleListOrder: () =>
+    set((state) => {
+      if (!state.listOrderStale) return {};
+      if (!sortsByStatusGroup()) return { listOrderStale: false };
+      const { sortKey, sortDirection } = useTaskUIStore.getState();
+      const tasks = [...state.tasks].sort((a, b) => compareTasks(a, b, sortKey, sortDirection));
+      return {
+        tasks,
+        taskIds: tasks.map((task) => task.id),
+        taskIndexById: indexTasks(tasks),
+        listOrderStale: false,
+      };
+    }),
 
   evictTasks: (ids) =>
     set((state) => {
@@ -494,6 +533,7 @@ export const useTaskDataStore = create<TaskDataStore>((set, get) => ({
       return {
         ...rebuildViewCollections(taskById, taskIds, { total: knownTotal }),
         page: append ? state.page + 1 : 0,
+        listOrderStale: append ? state.listOrderStale : false,
         nextCursor,
         hasMore: Boolean(nextCursor),
         filterOptions:
@@ -527,6 +567,7 @@ export const useTaskDataStore = create<TaskDataStore>((set, get) => ({
         existing.speedBps === merged.speedBps &&
         existing.connectionCount === merged.connectionCount &&
         existing.updatedAt === merged.updatedAt &&
+        existing.completedAt === merged.completedAt &&
         existing.fileName === merged.fileName &&
         existing.saveDir === merged.saveDir &&
         existing.errorMessage === merged.errorMessage &&
@@ -548,8 +589,11 @@ export const useTaskDataStore = create<TaskDataStore>((set, get) => ({
         // Do not invent sort position — ask TaskList to reload via ARC-07.
         viewReloadToken = state.viewReloadToken + 1;
       } else if (inView && matches && existing && existing.queuePosition !== merged.queuePosition) {
-        viewReloadToken = state.viewReloadToken + 1;
+        // The status-group order does not read the queue position.
+        if (!sortsByStatusGroup()) viewReloadToken = state.viewReloadToken + 1;
       }
+      const orderStale =
+        inView && matches && existing && sortsByStatusGroup() && statusGroupPlaceChanged(existing, merged);
 
       const statusChanged =
         !existing ||
@@ -568,6 +612,7 @@ export const useTaskDataStore = create<TaskDataStore>((set, get) => ({
           failureOptions: statusChanged ? undefined : state.failureOptions,
           viewReloadToken,
         }),
+        ...(orderStale ? { listOrderStale: true } : {}),
         ...(statusTransition
           ? {
               statusAnnounceEpoch: state.statusAnnounceEpoch + 1,
@@ -585,7 +630,9 @@ export const useTaskDataStore = create<TaskDataStore>((set, get) => ({
       let taskIds = [...state.taskIds];
       let viewReloadToken = state.viewReloadToken;
       let statusChangedAny = false;
+      let orderStale = false;
       let totalDelta = 0;
+      const statusGroupOrder = sortsByStatusGroup();
 
       for (const task of incoming) {
         const existing = taskById[task.id];
@@ -610,8 +657,12 @@ export const useTaskDataStore = create<TaskDataStore>((set, get) => ({
           totalDelta -= 1;
         } else if (!inView && matches) {
           viewReloadToken += 1;
-        } else if (inView && matches && existing && existing.queuePosition !== merged.queuePosition) {
-          viewReloadToken += 1;
+        } else if (inView && matches && existing) {
+          if (statusGroupOrder) {
+            if (statusGroupPlaceChanged(existing, merged)) orderStale = true;
+          } else if (existing.queuePosition !== merged.queuePosition) {
+            viewReloadToken += 1;
+          }
         }
       }
 
@@ -631,6 +682,7 @@ export const useTaskDataStore = create<TaskDataStore>((set, get) => ({
           failureOptions: statusChangedAny ? undefined : state.failureOptions,
           viewReloadToken,
         }),
+        ...(orderStale ? { listOrderStale: true } : {}),
       };
     }),
 
@@ -689,6 +741,8 @@ export const useTaskDataStore = create<TaskDataStore>((set, get) => ({
       let taskById = state.taskById;
       let changed = false;
       let statusChanged = false;
+      let orderStale = false;
+      const statusGroupOrder = sortsByStatusGroup();
 
       // Incremental stats deltas
       let dActive = 0;
@@ -725,6 +779,7 @@ export const useTaskDataStore = create<TaskDataStore>((set, get) => ({
         // Accumulate stats delta
         if (old.status !== nextTask.status) {
           statusChanged = true;
+          if (statusGroupOrder && statusGroupPlaceChanged(old, nextTask)) orderStale = true;
           statusTransitions.push({
             taskId: payload.taskId,
             previousStatus: old.status,
@@ -821,6 +876,7 @@ export const useTaskDataStore = create<TaskDataStore>((set, get) => ({
         taskIndexById: removed > 0 ? indexTasks(tasks) : state.taskIndexById,
         total: removed > 0 ? Math.max(0, state.total - removed) : state.total,
         failureOptions: statusChanged ? computeFailureOptions(Object.values(taskById)) : state.failureOptions,
+        ...(orderStale ? { listOrderStale: true } : {}),
         ...(statusChanged
           ? {
               statusAnnounceEpoch: state.statusAnnounceEpoch + 1,

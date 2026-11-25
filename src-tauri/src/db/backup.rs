@@ -9,14 +9,29 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{sqlite::SqlitePoolOptions, Row, SqlitePool};
+use sqlx::{
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
+    Row, SqlitePool,
+};
 
-use super::connection::{create_verified_backup, wal_checkpoint};
+use super::connection::{create_verified_backup, sqlite_file_options, wal_checkpoint};
 
 pub const BACKUP_MAGIC: &[u8; 4] = b"VIBE";
 pub const BACKUP_FORMAT_VERSION: u8 = 1;
 pub const PENDING_RESTORE_SUFFIX: &str = ".vibe-restore-pending";
 pub const CREDENTIALS_POLICY_MACHINE_BOUND: &str = "machine_bound_ciphertext";
+/// ARC-79: largest `.vibe-backup` file that is read. Verification holds the
+/// database payload in memory, so this bounds memory as well as turning an
+/// arbitrary large file into a fast rejection. Export refuses to write a
+/// backup above it so every backup this app writes can be restored.
+pub const MAX_BACKUP_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+/// ARC-79: the manifest is a small JSON object; a larger length field is
+/// corruption, not a manifest worth allocating for.
+const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+/// Fixed framing around the manifest and payload: magic, format version,
+/// manifest length, payload length and the SHA-256 trailer.
+const BACKUP_FRAMING_BYTES: u64 = 4 + 1 + 4 + 8 + 32;
+const COMPARE_CHUNK_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -99,15 +114,57 @@ pub async fn snapshot_database_to_path(
 fn copy_verified_snapshot(source: &Path, destination: &Path) -> Result<(), String> {
     std::fs::copy(source, destination)
         .map_err(|e| format!("Could not copy the snapshot to the destination volume: {e}"))?;
-    let source_bytes = std::fs::read(source)
-        .map_err(|e| format!("Could not re-read the snapshot for verification: {e}"))?;
-    let destination_bytes = std::fs::read(destination)
-        .map_err(|e| format!("Could not verify the copied snapshot: {e}"))?;
-    if source_bytes != destination_bytes {
-        let _ = std::fs::remove_file(destination);
-        return Err("The copied snapshot does not match the source; it was removed.".to_string());
+    match files_have_same_contents(source, destination) {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            let _ = std::fs::remove_file(destination);
+            Err("The copied snapshot does not match the source; it was removed.".to_string())
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(destination);
+            Err(format!("Could not verify the copied snapshot: {error}"))
+        }
     }
-    Ok(())
+}
+
+/// ARC-79: compare two files chunk by chunk. Reading both whole held two full
+/// copies of the database in memory just to check a copy.
+fn files_have_same_contents(left: &Path, right: &Path) -> std::io::Result<bool> {
+    let mut left = File::open(left)?;
+    let mut right = File::open(right)?;
+    if left.metadata()?.len() != right.metadata()?.len() {
+        return Ok(false);
+    }
+    let mut left_buffer = vec![0u8; COMPARE_CHUNK_BYTES];
+    let mut right_buffer = vec![0u8; COMPARE_CHUNK_BYTES];
+    loop {
+        let read = read_full_chunk(&mut left, &mut left_buffer)?;
+        // At the end of `left`, ask `right` for one byte to confirm it ended
+        // too (the lengths can change between the metadata check and now).
+        if read_full_chunk(&mut right, &mut right_buffer[..read.max(1)])? != read {
+            return Ok(false);
+        }
+        if read == 0 {
+            return Ok(true);
+        }
+        if left_buffer[..read] != right_buffer[..read] {
+            return Ok(false);
+        }
+    }
+}
+
+/// Fill `buffer` unless end of file comes first; returns the bytes read.
+fn read_full_chunk(file: &mut File, buffer: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match file.read(&mut buffer[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(filled)
 }
 
 pub fn pack_backup_file(
@@ -135,54 +192,100 @@ pub fn pack_backup_file(
 }
 
 pub fn parse_backup_bytes(bytes: &[u8]) -> Result<ParsedBackup, String> {
-    if bytes.len() < 4 + 1 + 4 + 8 + 32 {
-        return Err(engine_backup_error(
-            "backup_corrupt",
-            "Backup file is truncated.",
-        ));
+    parse_backup_from_reader(&mut std::io::Cursor::new(bytes), bytes.len() as u64)
+}
+
+/// ARC-79: read a backup file only after its framing says it is one.
+///
+/// The magic and format version come from the first nine bytes, and the size
+/// cap and the declared manifest and payload lengths are checked against the
+/// file length before the payload is read, so an arbitrary or huge file is
+/// rejected without being loaded.
+pub fn read_backup_file(path: &Path) -> Result<ParsedBackup, String> {
+    let read_error = |e: std::io::Error| {
+        engine_backup_error(
+            "backup_read_failed",
+            format!("Could not read backup file: {e}"),
+        )
+    };
+    let mut file = File::open(path).map_err(read_error)?;
+    let total_len = file.metadata().map_err(read_error)?.len();
+    parse_backup_from_reader(&mut std::io::BufReader::new(&mut file), total_len)
+}
+
+fn parse_backup_from_reader<R: Read>(
+    reader: &mut R,
+    total_len: u64,
+) -> Result<ParsedBackup, String> {
+    let truncated = |what: &str| {
+        engine_backup_error("backup_corrupt", format!("Backup file is truncated{what}."))
+    };
+    let read_exact = |reader: &mut R, buffer: &mut [u8], what: &str| {
+        reader.read_exact(buffer).map_err(|e| match e.kind() {
+            std::io::ErrorKind::UnexpectedEof => truncated(what),
+            _ => engine_backup_error(
+                "backup_read_failed",
+                format!("Could not read backup file: {e}"),
+            ),
+        })
+    };
+    if total_len < BACKUP_FRAMING_BYTES {
+        return Err(truncated(""));
     }
-    if &bytes[0..4] != BACKUP_MAGIC {
+    let mut header = [0u8; 9];
+    read_exact(reader, &mut header, "")?;
+    if &header[0..4] != BACKUP_MAGIC {
         return Err(engine_backup_error(
             "backup_invalid_magic",
             "Backup file magic does not match a Vibe backup.",
         ));
     }
-    let format_version = bytes[4];
+    let format_version = header[4];
     if format_version != BACKUP_FORMAT_VERSION {
         return Err(engine_backup_error(
             "backup_unsupported_version",
             format!("Unsupported backup format version: {format_version}"),
         ));
     }
-    let manifest_len = u32::from_le_bytes(bytes[5..9].try_into().unwrap()) as usize;
-    let manifest_start: usize = 9;
-    let manifest_end = manifest_start
-        .checked_add(manifest_len)
-        .ok_or_else(|| engine_backup_error("backup_corrupt", "Invalid manifest length."))?;
-    if manifest_end + 8 + 32 > bytes.len() {
+    if total_len > MAX_BACKUP_FILE_BYTES {
         return Err(engine_backup_error(
-            "backup_corrupt",
-            "Backup file is truncated while reading the manifest.",
+            "backup_too_large",
+            format!(
+                "Backup file is {total_len} bytes; the largest backup that can be restored is {MAX_BACKUP_FILE_BYTES} bytes."
+            ),
         ));
     }
-    let manifest_json = &bytes[manifest_start..manifest_end];
-    let db_len =
-        u64::from_le_bytes(bytes[manifest_end..manifest_end + 8].try_into().unwrap()) as usize;
-    let db_start = manifest_end + 8;
-    let db_end = db_start
+    let manifest_len = u64::from(u32::from_le_bytes(header[5..9].try_into().unwrap()));
+    if manifest_len > MAX_MANIFEST_BYTES {
+        return Err(engine_backup_error(
+            "backup_corrupt",
+            "Invalid manifest length.",
+        ));
+    }
+    if BACKUP_FRAMING_BYTES + manifest_len > total_len {
+        return Err(truncated(" while reading the manifest"));
+    }
+    let mut manifest_json = vec![0u8; manifest_len as usize];
+    read_exact(reader, &mut manifest_json, " while reading the manifest")?;
+    let mut db_len_bytes = [0u8; 8];
+    read_exact(reader, &mut db_len_bytes, " while reading the manifest")?;
+    let db_len = u64::from_le_bytes(db_len_bytes);
+    let declared_total = (BACKUP_FRAMING_BYTES + manifest_len)
         .checked_add(db_len)
         .ok_or_else(|| engine_backup_error("backup_corrupt", "Invalid database length."))?;
-    if db_end + 32 != bytes.len() {
+    if declared_total != total_len {
         return Err(engine_backup_error(
             "backup_corrupt",
             "Backup file length does not match the declared payload.",
         ));
     }
-    let database = &bytes[db_start..db_end];
-    let trailer = &bytes[db_end..];
+    let mut database = vec![0u8; db_len as usize];
+    read_exact(reader, &mut database, "")?;
+    let mut trailer = [0u8; 32];
+    read_exact(reader, &mut trailer, "")?;
     let mut hasher = Sha256::new();
-    hasher.update(manifest_json);
-    hasher.update(database);
+    hasher.update(&manifest_json);
+    hasher.update(&database);
     let digest = hasher.finalize();
     if digest.as_slice() != trailer {
         return Err(engine_backup_error(
@@ -190,7 +293,7 @@ pub fn parse_backup_bytes(bytes: &[u8]) -> Result<ParsedBackup, String> {
             "Backup checksum verification failed.",
         ));
     }
-    let manifest: BackupManifest = serde_json::from_slice(manifest_json).map_err(|e| {
+    let manifest: BackupManifest = serde_json::from_slice(&manifest_json).map_err(|e| {
         engine_backup_error(
             "backup_invalid_manifest",
             format!("Backup manifest is invalid: {e}"),
@@ -215,7 +318,7 @@ pub fn parse_backup_bytes(bytes: &[u8]) -> Result<ParsedBackup, String> {
             ),
         ));
     }
-    let expected_db_checksum = sha256_hex(&[database]);
+    let expected_db_checksum = sha256_hex(&[&database]);
     if !manifest
         .checksum
         .eq_ignore_ascii_case(&expected_db_checksum)
@@ -231,27 +334,7 @@ pub fn parse_backup_bytes(bytes: &[u8]) -> Result<ParsedBackup, String> {
             "Backup manifest database size does not match payload.",
         ));
     }
-    Ok(ParsedBackup {
-        manifest,
-        database: database.to_vec(),
-    })
-}
-
-pub fn read_backup_file(path: &Path) -> Result<ParsedBackup, String> {
-    let mut file = File::open(path).map_err(|e| {
-        engine_backup_error(
-            "backup_read_failed",
-            format!("Could not read backup file: {e}"),
-        )
-    })?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(|e| {
-        engine_backup_error(
-            "backup_read_failed",
-            format!("Could not read backup file: {e}"),
-        )
-    })?;
-    parse_backup_bytes(&bytes)
+    Ok(ParsedBackup { manifest, database })
 }
 
 pub fn write_backup_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -447,7 +530,32 @@ fn sync_parent_directory(parent: &Path) {
 #[cfg(not(unix))]
 fn sync_parent_directory(_parent: &Path) {}
 
-/// Materialize backup database bytes to a temp path and verify integrity + migrations.
+/// SEC-16: connect options for a database file that came from a backup.
+///
+/// `trusted_schema = OFF` keeps views and triggers stored in an untrusted
+/// schema from calling functions that have side effects while the file is
+/// inspected. It is a backstop: [`materialize_and_verify_backup_db`] rejects
+/// any schema that differs from the migrations before the file is used.
+pub(crate) fn untrusted_backup_options(path: &Path) -> SqliteConnectOptions {
+    sqlite_file_options(path).pragma("trusted_schema", "OFF")
+}
+
+/// Open a materialized backup database for inspection, one connection only.
+pub async fn open_backup_database(path: &Path, read_only: bool) -> Result<SqlitePool, String> {
+    SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(untrusted_backup_options(path).read_only(read_only))
+        .await
+        .map_err(|e| {
+            engine_backup_error(
+                "backup_invalid_database",
+                format!("Could not open the backup database: {e}"),
+            )
+        })
+}
+
+/// Materialize backup database bytes to a temp path and verify integrity,
+/// schema and migrations.
 ///
 /// `staging_dir` picks where the verified file lands. Pass the live database's
 /// parent directory on the restore path (ARC-53): the pending-restore rename
@@ -469,71 +577,207 @@ pub async fn materialize_and_verify_backup_db(
             ),
         ));
     }
-    let id = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
     let dir = staging_dir
         .filter(|dir| !dir.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(std::env::temp_dir);
-    let path = dir.join(format!("vibe-backup-verify-{id}.sqlite"));
-    std::fs::write(&path, database).map_err(|e| {
+    let path = write_private_staging_file(&dir, database).map_err(|e| {
         engine_backup_error(
             "backup_write_failed",
             format!("Could not materialize backup database: {e}"),
         )
     })?;
-    let url = format!("sqlite:{}?mode=rwc", path.display());
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect(&url)
-        .await
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&path);
-            engine_backup_error(
-                "backup_invalid_database",
-                format!("Could not open backup database: {e}"),
-            )
-        })?;
-    let integrity: String = match sqlx::query_scalar("PRAGMA integrity_check")
-        .fetch_one(&pool)
-        .await
-    {
-        Ok(value) => value,
-        Err(e) => {
-            // Cannot use map_err here: SqlitePool::close must be awaited.
-            pool.close().await;
-            let _ = std::fs::remove_file(&path);
-            return Err(engine_backup_error(
-                "backup_invalid_database",
-                format!("Backup integrity check failed: {e}"),
-            ));
+    let pool = match open_backup_database(&path, false).await {
+        Ok(pool) => pool,
+        Err(error) => {
+            remove_database_files(&path);
+            return Err(error);
         }
     };
-    if integrity != "ok" {
-        pool.close().await;
+    let verified = verify_materialized_backup(&pool).await;
+    pool.close().await;
+    if let Err(error) = verified {
+        remove_database_files(&path);
+        return Err(error);
+    }
+    Ok(path)
+}
+
+/// ARC-79: the materialized copy holds the whole backup, including encrypted
+/// credentials. It gets a random name, is created exclusively (never through
+/// a file or link someone else placed there first) and, on Unix, is readable
+/// by the current user only; SQLite gives its journal the same mode.
+fn write_private_staging_file(dir: &Path, database: &[u8]) -> std::io::Result<PathBuf> {
+    let path = dir.join(format!(
+        "vibe-backup-verify-{}.sqlite",
+        uuid::Uuid::new_v4()
+    ));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let written = options
+        .open(&path)
+        .and_then(|mut file| file.write_all(database));
+    if let Err(error) = written {
         let _ = std::fs::remove_file(&path);
+        return Err(error);
+    }
+    Ok(path)
+}
+
+/// Remove a materialized database and any journal SQLite left beside it.
+fn remove_database_files(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_owned();
+        sidecar.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(sidecar));
+    }
+}
+
+async fn verify_materialized_backup(pool: &SqlitePool) -> Result<(), String> {
+    let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
+        .fetch_one(pool)
+        .await
+        .map_err(|e| {
+            engine_backup_error(
+                "backup_invalid_database",
+                format!("Backup integrity check failed: {e}"),
+            )
+        })?;
+    if integrity != "ok" {
         return Err(engine_backup_error(
             "backup_invalid_database",
             format!("Backup integrity check failed: {integrity}"),
         ));
     }
-    if let Err(error) = super::connection::run_migrations_for_backup(&pool).await {
-        pool.close().await;
-        let _ = std::fs::remove_file(&path);
-        return Err(engine_backup_error(
-            "backup_migrate_failed",
-            format!("Backup database could not be migrated: {error}"),
-        ));
+    // SEC-16: migrations write to the backup's tables, so a trigger planted
+    // there would run during the migration itself. Refuse executable schema
+    // objects before migrating; the full comparison follows afterwards.
+    reject_executable_schema_objects(pool).await?;
+    super::connection::run_migrations_for_backup(pool)
+        .await
+        .map_err(|error| {
+            engine_backup_error(
+                "backup_migrate_failed",
+                format!("Backup database could not be migrated: {error}"),
+            )
+        })?;
+    verify_schema_matches_migrations(pool).await?;
+    validate_backup_secrets(pool).await
+}
+
+/// One `sqlite_schema` row: type, name, table name and creating SQL.
+type SchemaObject = (String, String, String, Option<String>);
+
+/// SEC-16: the project's migrations create no triggers, views or virtual
+/// tables, so any of them in a backup was put there by someone else.
+async fn reject_executable_schema_objects(pool: &SqlitePool) -> Result<(), String> {
+    let found: Option<(String, String)> = sqlx::query_as(
+        "SELECT type, name FROM sqlite_schema WHERE type IN ('trigger', 'view')
+         UNION ALL
+         SELECT type, name FROM pragma_table_list WHERE schema = 'main' AND type NOT IN ('table', 'view')
+         LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| {
+        engine_backup_error(
+            "backup_invalid_database",
+            format!("Could not read the backup schema: {e}"),
+        )
+    })?;
+    match found {
+        Some((kind, name)) => Err(schema_mismatch(format!(
+            "unexpected {kind} {}",
+            quoted_name(&name)
+        ))),
+        None => Ok(()),
     }
-    let structure = validate_backup_secrets(&pool).await;
+}
+
+/// SEC-16: after migration a backup written by this app has exactly the
+/// schema the migrations create. Integrity, migration and row checks all
+/// pass for a crafted file whose extra trigger re-applies a scrubbed setting
+/// or rewrites task paths on the next status change, and the restored file
+/// becomes the live database as is, so every difference is refused.
+///
+/// `_sqlx_migrations` is the one exception: sqlx creates it, older sqlx
+/// releases wrote its definition differently, and the migrator has already
+/// validated its rows. A trigger on it is still compared and refused.
+async fn verify_schema_matches_migrations(pool: &SqlitePool) -> Result<(), String> {
+    let expected = reference_schema().await?;
+    let actual = read_schema_objects(pool).await?;
+    if let Some(object) = actual.iter().find(|object| !expected.contains(object)) {
+        return Err(schema_mismatch(format!(
+            "unexpected {} {}",
+            object.0,
+            quoted_name(&object.1)
+        )));
+    }
+    if let Some(object) = expected.iter().find(|object| !actual.contains(object)) {
+        return Err(schema_mismatch(format!(
+            "missing {} {}",
+            object.0,
+            quoted_name(&object.1)
+        )));
+    }
+    Ok(())
+}
+
+/// The schema a fresh database gets from the bundled migrations.
+async fn reference_schema() -> Result<Vec<SchemaObject>, String> {
+    let reference_error = |e: String| {
+        engine_backup_error(
+            "backup_invalid_database",
+            format!("Could not build the reference schema: {e}"),
+        )
+    };
+    // One connection: every in-memory connection is a separate database.
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(SqliteConnectOptions::new().in_memory(true))
+        .await
+        .map_err(|e| reference_error(e.to_string()))?;
+    let migrated = super::connection::run_migrations_for_backup(&pool).await;
+    let objects = match migrated {
+        Ok(()) => read_schema_objects(&pool).await,
+        Err(error) => Err(reference_error(error)),
+    };
     pool.close().await;
-    if let Err(error) = structure {
-        let _ = std::fs::remove_file(&path);
-        return Err(error);
-    }
-    Ok(path)
+    objects
+}
+
+async fn read_schema_objects(pool: &SqlitePool) -> Result<Vec<SchemaObject>, String> {
+    sqlx::query_as(
+        "SELECT type, name, tbl_name, sql FROM sqlite_schema
+         WHERE NOT ((type = 'table' AND name = '_sqlx_migrations')
+                 OR (type = 'index' AND tbl_name = '_sqlx_migrations'))
+         ORDER BY type, name",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| {
+        engine_backup_error(
+            "backup_invalid_database",
+            format!("Could not read the backup schema: {e}"),
+        )
+    })
+}
+
+fn schema_mismatch(detail: String) -> String {
+    engine_backup_error(
+        "backup_schema_mismatch",
+        format!("The backup database schema does not match this app's schema: {detail}."),
+    )
+}
+
+/// Object names come from the untrusted file: escape and bound them before
+/// they reach a diagnostic.
+fn quoted_name(name: &str) -> String {
+    let bounded: String = name.chars().take(80).collect();
+    format!("{bounded:?}")
 }
 
 /// Inspect only encoding, nonce size and tag size. Never decrypt backup
@@ -760,17 +1004,7 @@ pub async fn enforce_backup_path_policy(
             "No allowed download root is configured, so the backup cannot be validated.",
         ));
     }
-    let url = format!("sqlite:{}?mode=ro", verified_db.display());
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect(&url)
-        .await
-        .map_err(|e| {
-            engine_backup_error(
-                "backup_invalid_database",
-                format!("Could not open the backup database for validation: {e}"),
-            )
-        })?;
+    let pool = open_backup_database(verified_db, true).await?;
     let scan = scan_backup_path_policy(&pool, allowed_roots).await;
     pool.close().await;
     let scan = scan?;
@@ -823,17 +1057,7 @@ pub async fn remap_backup_paths(
             "The migration target folder must be an absolute path.",
         ));
     }
-    let url = format!("sqlite:{}?mode=rw", verified_db.display());
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect(&url)
-        .await
-        .map_err(|e| {
-            engine_backup_error(
-                "backup_invalid_database",
-                format!("Could not open the backup database for remapping: {e}"),
-            )
-        })?;
+    let pool = open_backup_database(verified_db, false).await?;
     let result = remap_in_pool(&pool, new_root, old_default).await;
     pool.close().await;
     result
@@ -1061,17 +1285,7 @@ pub async fn backup_settings_preview(
 /// Re-run `PRAGMA integrity_check` on a materialized backup database, e.g.
 /// after a path remap rewrote its rows.
 pub async fn verify_backup_integrity(verified_db: &Path) -> Result<(), String> {
-    let url = format!("sqlite:{}?mode=ro", verified_db.display());
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect(&url)
-        .await
-        .map_err(|e| {
-            engine_backup_error(
-                "backup_invalid_database",
-                format!("Could not reopen the backup database: {e}"),
-            )
-        })?;
+    let pool = open_backup_database(verified_db, true).await?;
     let integrity: Result<String, _> = sqlx::query_scalar("PRAGMA integrity_check")
         .fetch_one(&pool)
         .await;
@@ -1096,11 +1310,31 @@ pub fn pending_restore_path(db_path: &Path) -> PathBuf {
 }
 
 /// Replace live DB + sidecars with the pending restored file.
+///
+/// SEC-16: the pending file is checked and scrubbed *before* it replaces the
+/// live database. Previously the swap came first and a failed scrub was only
+/// logged, so startup went on with a restored database whose completion
+/// command, ffmpeg path and network grants were never reset. Now a pending
+/// file that fails the schema check or the scrub is discarded and the live
+/// database stays as it was. The schema is checked again here because a file
+/// staged by an older build never went through that check.
 pub async fn apply_pending_restore_if_any(db_path: &Path) -> Result<bool, String> {
     let pending = pending_restore_path(db_path);
     if !pending.exists() {
         return Ok(false);
     }
+    let scrub = match prepare_pending_restore(&pending).await {
+        Ok(observation) => observation,
+        Err(error) => {
+            tracing::error!(
+                error = %error,
+                "pending restore rejected; the live database was kept"
+            );
+            remove_database_files(&pending);
+            let _ = super::restore_report::take_staging_meta(&pending);
+            return Ok(false);
+        }
+    };
     // Replace live DB + sidecars with the pending restored file.
     for sidecar in ["-wal", "-shm", "-journal"] {
         let mut side = db_path.as_os_str().to_owned();
@@ -1116,17 +1350,9 @@ pub async fn apply_pending_restore_if_any(db_path: &Path) -> Result<bool, String
     }
     std::fs::rename(&pending, db_path)
         .map_err(|e| format!("Could not apply pending restore database: {e}"))?;
-    let scrub = match post_restore_scrub(db_path).await {
-        Ok(observation) => Some(observation),
-        Err(error) => {
-            tracing::warn!(error = %error, "post-restore settings scrub failed");
-            None
-        }
-    };
     // §3.7: the Backup Center surfaces "what to reconfigure" after the swap.
     // Best-effort — a report failure must never block startup.
-    if let Err(error) =
-        super::restore_report::write_report_after_swap(db_path, scrub.as_ref()).await
+    if let Err(error) = super::restore_report::write_report_after_swap(db_path, Some(&scrub)).await
     {
         tracing::warn!(error = %error, "post-restore report could not be written");
     }
@@ -1135,6 +1361,19 @@ pub async fn apply_pending_restore_if_any(db_path: &Path) -> Result<bool, String
         "applied pending vibe-backup restore"
     );
     Ok(true)
+}
+
+/// Check the pending file's schema, then scrub it in place.
+async fn prepare_pending_restore(pending: &Path) -> Result<RestoreScrubObservation, String> {
+    let pool = open_pending_restore(pending).await?;
+    let prepared = async {
+        reject_executable_schema_objects(&pool).await?;
+        verify_schema_matches_migrations(&pool).await?;
+        post_restore_scrub(&pool).await
+    }
+    .await;
+    pool.close().await;
+    prepared
 }
 
 /// What the pre-restore settings looked like, captured before the
@@ -1146,24 +1385,20 @@ pub struct RestoreScrubObservation {
     pub completion_action_was: Option<String>,
 }
 
-/// FUN-26 + SEC-09: run right after the restored database replaced the live
+/// FUN-26 + SEC-09: run on the pending file just before it replaces the live
 /// one. A previous fix wrote `proxy_password_saved=false` into the live DB —
-/// which this swap then overwrote, so the restored row claimed a password the
+/// which the swap then overwrote, so the restored row claimed a password the
 /// local keyring never had. Fix the flag against keyring reality here, and
 /// scrub settings that must never silently execute after a restore from
 /// another machine.
-async fn post_restore_scrub(db_path: &Path) -> Result<RestoreScrubObservation, String> {
-    let connection = sqlite_connect_single(db_path).await?;
+async fn post_restore_scrub(pool: &SqlitePool) -> Result<RestoreScrubObservation, String> {
     let proxy_password_present =
         crate::proxy::load_proxy_password().is_ok_and(|value| value.is_some());
-    let mut conn = connection
+    let mut conn = pool
         .acquire()
         .await
         .map_err(|e| format!("Could not acquire the restored database connection: {e}"))?;
-    let result = run_restore_scrub_core(&mut conn, proxy_password_present).await;
-    drop(conn);
-    connection.close().await;
-    result
+    run_restore_scrub_core(&mut conn, proxy_password_present).await
 }
 
 /// Scrub core operating on an open connection, shared by the startup swap
@@ -1247,16 +1482,17 @@ async fn read_optional_setting(
     Ok(row.map(|(value,)| value))
 }
 
-/// Opens a single short-lived connection for the post-restore scrub (the pool
-/// for the new DB is not up yet at this point in startup).
-async fn sqlite_connect_single(db_path: &Path) -> Result<sqlx::SqlitePool, String> {
-    let url = format!("sqlite://{}?mode=rw", db_path.display());
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+/// Opens a single short-lived connection to the pending restore file (the
+/// pool for the new DB is not up yet at this point in startup). Rollback
+/// journaling keeps every committed scrub write inside the file itself: the
+/// file is renamed onto the live path afterwards, and a WAL left beside the
+/// pending name would not follow it.
+async fn open_pending_restore(pending: &Path) -> Result<sqlx::SqlitePool, String> {
+    SqlitePoolOptions::new()
         .max_connections(1)
-        .connect(&url)
+        .connect_with(untrusted_backup_options(pending).journal_mode(SqliteJournalMode::Delete))
         .await
-        .map_err(|e| format!("Could not open the restored database for scrubbing: {e}"))?;
-    Ok(pool)
+        .map_err(|e| format!("Could not open the restored database for scrubbing: {e}"))
 }
 
 fn engine_backup_error(code: &str, message: impl Into<String>) -> String {
@@ -1266,6 +1502,39 @@ fn engine_backup_error(code: &str, message: impl Into<String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ARC-79: the cross-volume copy check compares in chunks; it must still
+    /// see a difference in the last chunk, a length difference and equality
+    /// across a chunk boundary.
+    #[test]
+    fn arc79_chunked_comparison_matches_a_full_comparison() {
+        let directory =
+            std::env::temp_dir().join(format!("vibe-arc79-compare-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).expect("create test directory");
+        let write = |name: &str, bytes: &[u8]| {
+            let path = directory.join(name);
+            std::fs::write(&path, bytes).expect("write");
+            path
+        };
+        let long: Vec<u8> = (0..COMPARE_CHUNK_BYTES * 2 + 17)
+            .map(|index| (index % 251) as u8)
+            .collect();
+        let mut last_byte_differs = long.clone();
+        *last_byte_differs.last_mut().unwrap() ^= 1;
+
+        let original = write("original", &long);
+        let same = write("same", &long);
+        let differs = write("differs", &last_byte_differs);
+        let shorter = write("shorter", &long[..long.len() - 1]);
+        let empty_a = write("empty-a", b"");
+        let empty_b = write("empty-b", b"");
+
+        assert!(files_have_same_contents(&original, &same).unwrap());
+        assert!(!files_have_same_contents(&original, &differs).unwrap());
+        assert!(!files_have_same_contents(&original, &shorter).unwrap());
+        assert!(files_have_same_contents(&empty_a, &empty_b).unwrap());
+        let _ = std::fs::remove_dir_all(directory);
+    }
 
     #[test]
     fn pack_and_parse_round_trip() {

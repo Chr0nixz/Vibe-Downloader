@@ -14,7 +14,7 @@ use super::{
 };
 use crate::{
     db,
-    download::error::engine_error,
+    download::{error::engine_error, xml_text::XmlText},
     models::{
         EngineCapabilities, ProbedFile, TaskKind, WebDavDirectoryEntry, WebDavDirectoryProbe,
     },
@@ -500,11 +500,13 @@ fn parse_webdav_multistatus(
     target: &WebDavTarget,
     text: &str,
 ) -> Result<Vec<WebDavDirectoryEntry>, String> {
+    // FUN-43: no `trim_text`; `XmlText` assembles each property across the
+    // `Text`/`GeneralRef` events quick-xml splits an `&amp;` into and trims
+    // the whole value once.
     let mut reader = Reader::from_str(text);
-    reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
     let mut current: Option<ParsedDavResponse> = None;
-    let mut text_target: Option<String> = None;
+    let mut text_target: Option<(String, XmlText)> = None;
     let mut responses = Vec::new();
 
     loop {
@@ -514,7 +516,7 @@ fn parse_webdav_multistatus(
                 match name.as_str() {
                     "response" => current = Some(ParsedDavResponse::default()),
                     "href" | "displayname" | "getcontentlength" | "getcontenttype" => {
-                        text_target = Some(name);
+                        text_target = Some((name, XmlText::default()));
                     }
                     "collection" => {
                         if let Some(current) = current.as_mut() {
@@ -530,39 +532,31 @@ fn parse_webdav_multistatus(
                 }
             }
             Ok(Event::Text(event)) => {
-                if let (Some(current), Some(target)) = (current.as_mut(), text_target.as_deref()) {
-                    let value = event
-                        .decode()
-                        .map(|value| value.into_owned())
-                        .unwrap_or_default();
-                    match target {
-                        "href" => current.href = value.trim().to_string(),
-                        "displayname" => {
-                            let value = value.trim();
-                            if !value.is_empty() {
-                                current.display_name = Some(percent_decode_lossy(value));
-                            }
-                        }
-                        "getcontentlength" => {
-                            current.content_length = value.trim().parse::<i64>().ok();
-                        }
-                        "getcontenttype" => {
-                            let value = value.trim();
-                            if !value.is_empty() {
-                                current.content_type = Some(value.to_string());
-                            }
-                        }
-                        _ => {}
-                    }
+                if let Some((_, value)) = text_target.as_mut() {
+                    value.push_text(&event);
+                }
+            }
+            Ok(Event::CData(event)) => {
+                if let Some((_, value)) = text_target.as_mut() {
+                    value.push_cdata(&event);
+                }
+            }
+            Ok(Event::GeneralRef(event)) => {
+                if let Some((_, value)) = text_target.as_mut() {
+                    value.push_reference(&event);
                 }
             }
             Ok(Event::End(event)) => {
                 let name = local_name(event.name().as_ref());
-                if matches!(
-                    name.as_str(),
-                    "href" | "displayname" | "getcontentlength" | "getcontenttype"
-                ) {
-                    text_target = None;
+                if text_target
+                    .as_ref()
+                    .is_some_and(|(target, _)| *target == name)
+                {
+                    if let (Some((target, value)), Some(current)) =
+                        (text_target.take(), current.as_mut())
+                    {
+                        current.set_property(&target, value.finish());
+                    }
                 }
                 if name == "response" {
                     if let Some(response) = current.take() {
@@ -594,6 +588,18 @@ fn parse_webdav_multistatus(
 }
 
 impl ParsedDavResponse {
+    fn set_property(&mut self, name: &str, value: String) {
+        match name {
+            "href" => self.href = value,
+            "displayname" if !value.is_empty() => {
+                self.display_name = Some(percent_decode_lossy(&value));
+            }
+            "getcontentlength" => self.content_length = value.parse::<i64>().ok(),
+            "getcontenttype" if !value.is_empty() => self.content_type = Some(value),
+            _ => {}
+        }
+    }
+
     fn into_entry(
         self,
         target: &WebDavTarget,
@@ -654,14 +660,31 @@ fn local_name(name: &[u8]) -> String {
         .to_ascii_lowercase()
 }
 
+/// Decode `%XX` escapes byte by byte; a `%` not followed by two hex digits
+/// stays as written.
+///
+/// FUN-51: the previous version sliced the `&str` at byte offsets, which
+/// panics when a `%` is followed by a multibyte character. That happens in
+/// raw `displayname` text (`100%完成.txt`), and the panic killed the
+/// directory probe command.
 fn percent_decode_lossy(value: &str) -> String {
+    fn hex(byte: u8) -> Option<u8> {
+        char::from(byte)
+            .to_digit(16)
+            .and_then(|digit| u8::try_from(digit).ok())
+    }
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let Ok(hex) = u8::from_str_radix(&value[index + 1..index + 3], 16) {
-                out.push(hex);
+        if bytes[index] == b'%' {
+            let escaped = bytes
+                .get(index + 1)
+                .copied()
+                .and_then(hex)
+                .zip(bytes.get(index + 2).copied().and_then(hex));
+            if let Some((high, low)) = escaped {
+                out.push((high << 4) | low);
                 index += 3;
                 continue;
             }
@@ -669,7 +692,7 @@ fn percent_decode_lossy(value: &str) -> String {
         out.push(bytes[index]);
         index += 1;
     }
-    String::from_utf8_lossy(&out).to_string()
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(test)]
@@ -722,5 +745,57 @@ mod tests {
             Some("webdavs://example.com/files/movie.mp4")
         );
         assert!(entries[1].is_collection);
+    }
+
+    #[test]
+    fn fun51_percent_decoding_never_splits_a_multibyte_character() {
+        // A `%` followed by a multibyte character used to slice the string
+        // inside that character and panic.
+        assert_eq!(percent_decode_lossy("100%完成.txt"), "100%完成.txt");
+        assert_eq!(percent_decode_lossy("%E5%AE%8C%E6%88%90"), "完成");
+        assert_eq!(percent_decode_lossy("50%"), "50%");
+        assert_eq!(percent_decode_lossy("%4"), "%4");
+        assert_eq!(percent_decode_lossy("%zz%41"), "%zzA");
+        // `u8::from_str_radix` accepted a sign; `%+1` is not an escape.
+        assert_eq!(percent_decode_lossy("%+1"), "%+1");
+    }
+
+    #[test]
+    fn fun43_multistatus_entities_and_raw_percent_names_parse() {
+        let target = WebDavTarget::parse_directory("webdav://example.com/files/").expect("target");
+        let entries = parse_webdav_multistatus(
+            &target,
+            r#"<d:multistatus xmlns:d="DAV:">
+              <d:response>
+                <d:href>/files/Tom%20&amp;%20Jerry.mkv</d:href>
+                <d:propstat><d:prop>
+                  <d:displayname>Tom &amp; Jerry &#8212; S01.mkv</d:displayname>
+                  <d:getcontentlength> 42 </d:getcontentlength>
+                </d:prop></d:propstat>
+              </d:response>
+              <d:response>
+                <d:href>/files/100%25%E5%AE%8C%E6%88%90.txt</d:href>
+                <d:propstat><d:prop><d:displayname>100%完成.txt</d:displayname></d:prop></d:propstat>
+              </d:response>
+              <d:response>
+                <d:href><![CDATA[/files/a&b.txt]]></d:href>
+              </d:response>
+            </d:multistatus>"#,
+        )
+        .expect("entries");
+
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].name, "Tom & Jerry \u{2014} S01.mkv");
+        assert_eq!(
+            entries[0].href,
+            "webdav://example.com/files/Tom%20&%20Jerry.mkv"
+        );
+        assert_eq!(entries[0].size.as_deref(), Some("42"));
+        assert_eq!(entries[1].name, "100%完成.txt");
+        assert_eq!(
+            entries[1].href,
+            "webdav://example.com/files/100%25%E5%AE%8C%E6%88%90.txt"
+        );
+        assert_eq!(entries[2].name, "a&b.txt");
     }
 }

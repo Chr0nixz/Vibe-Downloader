@@ -80,6 +80,22 @@ pub async fn create_app_backup(
     let snapshot_path = dest.with_extension("sqlite.tmp");
     let used_copy_fallback =
         snapshot_database_to_path(&state.pool, &db_path, &snapshot_path).await?;
+    // ARC-79: restore refuses files above the cap, so refuse to write one.
+    // The 64 KiB margin covers the manifest and the framing around the payload.
+    let snapshot_bytes = fs::metadata(&snapshot_path)
+        .await
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    if snapshot_bytes > db::MAX_BACKUP_FILE_BYTES.saturating_sub(64 * 1024) {
+        let _ = fs::remove_file(&snapshot_path).await;
+        return Err(backup_error(
+            "backup_too_large",
+            format!(
+                "The database is {snapshot_bytes} bytes; backups larger than {} bytes cannot be restored.",
+                db::MAX_BACKUP_FILE_BYTES
+            ),
+        ));
+    }
     let database = fs::read(&snapshot_path).await.map_err(|e| {
         backup_error(
             "backup_read_failed",
@@ -163,17 +179,7 @@ async fn describe_verified_backup(
     ),
     String,
 > {
-    let url = format!("sqlite://{}?mode=ro", verified.display());
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect(&url)
-        .await
-        .map_err(|e| {
-            backup_error(
-                "backup_invalid_database",
-                format!("Could not open the materialized backup: {e}"),
-            )
-        })?;
+    let pool = db::open_backup_database(verified, true).await?;
     let contents = db::count_contents(&pool).await;
     let settings_preview = db::backup_settings_preview(&pool).await;
     pool.close().await;
@@ -188,17 +194,7 @@ async fn describe_verified_backup(
     if !allowed_roots.contains(&live_default_dir) {
         allowed_roots.push(live_default_dir);
     }
-    let scan_url = format!("sqlite://{}?mode=ro", verified.display());
-    let scan_pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect(&scan_url)
-        .await
-        .map_err(|e| {
-            backup_error(
-                "backup_invalid_database",
-                format!("Could not reopen the materialized backup: {e}"),
-            )
-        })?;
+    let scan_pool = db::open_backup_database(verified, true).await?;
     let scanned = db::scan_backup_path_policy(&scan_pool, &allowed_roots).await;
     scan_pool.close().await;
     let scan = scanned?;
@@ -290,17 +286,13 @@ pub async fn restore_app_backup(
                 "The migration target folder must be an absolute path.",
             ));
         }
-        let snapshot_settings_url = format!("sqlite://{}?mode=ro", verified.display());
-        let snapshot_pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect(&snapshot_settings_url)
-            .await
-            .map_err(|e| {
-                backup_error(
-                    "backup_invalid_database",
-                    format!("Could not reopen the materialized backup: {e}"),
-                )
-            })?;
+        let snapshot_pool = match db::open_backup_database(&verified, true).await {
+            Ok(pool) => pool,
+            Err(error) => {
+                let _ = fs::remove_file(&verified).await;
+                return Err(error);
+            }
+        };
         let preview = db::backup_settings_preview(&snapshot_pool).await;
         snapshot_pool.close().await;
         let preview = preview?;

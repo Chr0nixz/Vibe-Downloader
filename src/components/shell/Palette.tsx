@@ -1070,6 +1070,13 @@ function buildCommands({
     keywords: string[];
   }> = [
     {
+      id: "status",
+      label: t("taskList.sortStatusAsc"),
+      key: "status",
+      direction: "asc",
+      keywords: keyword("sort", "status", "排序", "状态"),
+    },
+    {
       id: "updated",
       label: t("taskList.sortUpdatedDesc"),
       key: "updated_at",
@@ -1103,13 +1110,6 @@ function buildCommands({
       key: "speed",
       direction: "desc",
       keywords: keyword("sort", "speed", "排序", "速度"),
-    },
-    {
-      id: "status",
-      label: t("taskList.sortStatusAsc"),
-      key: "status",
-      direction: "asc",
-      keywords: keyword("sort", "status", "排序", "状态"),
     },
   ];
   sortCommands.forEach((sort) => {

@@ -97,6 +97,42 @@ impl<'a> TaskTransitionInput<'a> {
     }
 }
 
+/// Values every stop that lands in `Paused` records: status, `paused` event and
+/// work units reset to `Pending`.
+///
+/// ARC-68: the user pause command and the supervisor's cancellation
+/// convergence both write a pause. Whichever side observes the drained worker
+/// first records it with this shared input, so the timeline and segment state
+/// do not depend on whether the stop finished inside the command's grace
+/// period.
+const PAUSE_TRANSITION: TaskTransitionInput<'static> = TaskTransitionInput {
+    target: TaskStatus::Paused,
+    downloaded_bytes: None,
+    speed_bps: 0,
+    connection_count: 0,
+    health_summary: Some("Paused"),
+    error_message: None,
+    event_type: Some("paused"),
+    event_message: Some("Paused"),
+};
+
+/// Transitions a task to `Paused` with the shared pause bookkeeping. See
+/// [`PAUSE_TRANSITION`].
+pub async fn transition_task_to_paused<T: DownloadEventTarget + ?Sized>(
+    app: &T,
+    pool: &SqlitePool,
+    task_id: &str,
+) -> Result<TaskRecord, TransitionError> {
+    transition_task_inner(
+        app,
+        pool,
+        task_id,
+        PAUSE_TRANSITION,
+        Some((SegmentStatus::Pending, None, None)),
+    )
+    .await
+}
+
 /// Unified state transition entry point.
 ///
 /// - Validates transition legality (returns `TransitionError::Illegal` if invalid, no DB write)

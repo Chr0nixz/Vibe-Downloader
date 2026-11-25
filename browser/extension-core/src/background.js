@@ -1,5 +1,6 @@
 importScripts("logger.js");
 importScripts("capture-policy.js");
+importScripts("bridge-auth.js");
 
 const log = createLogger("background");
 const HOST_NAME = "com.vibe_downloader.native_host";
@@ -11,6 +12,7 @@ const HEADER_CACHE_TTL_MS = 30_000;
 const MAX_HEADER_CACHE = 80;
 const MAX_LIVE_TASK_CACHE = 120;
 const MAX_MEDIA_CANDIDATES = 40;
+const BRIDGE_HELLO_TIMEOUT_MS = 5_000;
 const ACTIVE_TASK_STATUSES = new Set([
   "queued",
   "downloading",
@@ -39,6 +41,7 @@ const mediaCandidates = new Map();
 
 let ws = null;
 let bridge = null;
+let bridgeConnecting = null;
 let reconnectTimer = null;
 let lastStatus = "disconnected";
 let captureSettingsCache = normalizeCaptureSettings(null);
@@ -61,8 +64,10 @@ async function restoreSessionState() {
   try {
     const data = await api.storage.session.get([SESSION_TASKS_KEY, SESSION_BRIDGE_KEY, SESSION_STATUS_KEY]);
     if (data[SESSION_STATUS_KEY]) lastStatus = data[SESSION_STATUS_KEY];
-    if (data[SESSION_BRIDGE_KEY]?.wsUrl && data[SESSION_BRIDGE_KEY]?.token) {
-      bridge = data[SESSION_BRIDGE_KEY];
+    const saved = data[SESSION_BRIDGE_KEY];
+    // SEC-24: a bridge saved without a server key cannot be verified.
+    if (saved?.wsUrl && saved?.token && saved?.serverKey) {
+      bridge = saved;
     }
     const tasks = data[SESSION_TASKS_KEY];
     if (Array.isArray(tasks)) {
@@ -104,7 +109,7 @@ function updateBadge() {
 void (async () => {
   await restoreSessionState();
   await ensureBridge();
-})();
+})().catch((error) => log.debug("bridge not connected at startup", error));
 
 api.runtime.onInstalled.addListener(() => {
   log.info("extension installed, registering context menus");
@@ -309,45 +314,100 @@ async function sendDownloadUrl({
     log.warn("realtime create failed, falling back to native messaging", error);
   }
 
-  const response = await nativeMessage(payload);
+  // SEC-26: the native host writes this payload to a handoff file, so
+  // forwarded headers (Cookie in capture builds) never take this path.
+  const response = await nativeMessage({ ...payload, forwardedHeaders: [] });
   recordRecentHandoff(payload, response?.status ?? "accepted", response?.errorMessage ?? null);
+  // UX-52: bootstrap no longer launches the app, so connect once the
+  // handoff has started it.
+  if (response?.appStarted) scheduleReconnect(5);
   return response;
 }
 
 async function ensureBridge() {
   if (ws?.readyState === WebSocket.OPEN) return;
-  if (!bridge) {
-    const response = await nativeMessage({ action: "bootstrap" });
-    if (!response?.wsUrl || !response?.token) {
-      throw new Error(response?.errorMessage ?? "Vibe realtime bridge is unavailable.");
+  if (bridgeConnecting) return bridgeConnecting;
+  bridgeConnecting = (async () => {
+    if (!bridge) {
+      // UX-52: the native host only reports a running app; it never
+      // launches one for a bootstrap.
+      const response = await nativeMessage({ action: "bootstrap" });
+      if (!response?.wsUrl || !response?.token || !response?.serverKey) {
+        throw new Error(response?.errorMessage ?? "Vibe realtime bridge is unavailable.");
+      }
+      bridge = { wsUrl: response.wsUrl, token: response.token, serverKey: response.serverKey };
+      scheduleSessionSave();
     }
-    bridge = { wsUrl: response.wsUrl, token: response.token };
-    scheduleSessionSave();
+    await connectWs();
+  })();
+  try {
+    await bridgeConnecting;
+  } finally {
+    bridgeConnecting = null;
   }
-  await connectWs();
 }
 
+// SEC-24: a socket becomes `ws` (and so receives handoffs and settings
+// requests) only after its first message proves the server holds the
+// bootstrap's server key. A process that took over a stale port gets the
+// token in the URL but cannot produce the proof, so it receives nothing and
+// handoffs fall back to native messaging.
 function connectWs() {
   return new Promise((resolve, reject) => {
     if (!bridge) {
       reject(new Error("Bridge bootstrap is missing."));
       return;
     }
-    const socket = new WebSocket(`${bridge.wsUrl}?token=${encodeURIComponent(bridge.token)}`);
-    ws = socket;
-    socket.addEventListener("open", () => {
-      lastStatus = "connected";
-      scheduleSessionSave();
-      updateBadge();
-      resolve();
-      void sendWsRequest("getSettings", null)
-        .then((settings) => saveLocalCaptureSettings(settings))
-        .catch((error) => log.warn("failed to sync capture settings", error));
+    const current = bridge;
+    const nonce = VibeBridgeAuth.bridgeNonce();
+    const socket = new WebSocket(`${current.wsUrl}?token=${encodeURIComponent(current.token)}&nonce=${nonce}`);
+    let verified = false;
+    let settled = false;
+    let inbox = Promise.resolve();
+    const fail = (reason) => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(reason));
+    };
+    const helloTimer = setTimeout(() => {
+      if (verified) return;
+      log.warn("realtime bridge did not prove its identity in time");
+      fail("Vibe realtime bridge did not prove its identity.");
+      socket.close();
+    }, BRIDGE_HELLO_TIMEOUT_MS);
+    socket.addEventListener("message", (event) => {
+      // Verification is async; keep later messages in order behind it.
+      inbox = inbox.then(async () => {
+        if (verified) {
+          handleWsMessage(event.data);
+          return;
+        }
+        if (settled) return;
+        const proven = await VibeBridgeAuth.verifyServerHello(current.serverKey, nonce, event.data).catch(() => false);
+        if (!proven) {
+          log.warn("realtime bridge failed identity verification");
+          fail("Vibe realtime bridge failed identity verification.");
+          socket.close();
+          return;
+        }
+        verified = true;
+        settled = true;
+        clearTimeout(helloTimer);
+        ws = socket;
+        lastStatus = "connected";
+        scheduleSessionSave();
+        updateBadge();
+        resolve();
+        void sendWsRequest("getSettings", null)
+          .then((settings) => saveLocalCaptureSettings(settings))
+          .catch((error) => log.warn("failed to sync capture settings", error));
+      });
     });
-    socket.addEventListener("message", (event) => handleWsMessage(event.data));
     socket.addEventListener("close", () => {
+      clearTimeout(helloTimer);
+      fail("Vibe realtime bridge closed before proving its identity.");
       lastStatus = "disconnected";
-      ws = null;
+      if (ws === socket) ws = null;
       // Reset bridge so ensureBridge re-bootstraps a fresh token on the next
       // attempt. Without this, a stale token (e.g. after desktop app restart)
       // would cause an infinite reconnect loop.
@@ -355,14 +415,16 @@ function connectWs() {
       scheduleSessionSave();
       updateBadge();
       rejectPendingWsRequests("Realtime bridge disconnected.");
-      scheduleReconnect();
+      // Only a verified session reconnects; an unverified server is not
+      // retried in a loop.
+      if (verified) scheduleReconnect();
     });
     socket.addEventListener("error", () => {
       lastStatus = "error";
       bridge = null;
       scheduleSessionSave();
       updateBadge();
-      reject(new Error("Vibe realtime bridge connection failed."));
+      fail("Vibe realtime bridge connection failed.");
     });
   });
 }
@@ -481,11 +543,14 @@ function rejectPendingWsRequests(message) {
   }
 }
 
-function scheduleReconnect() {
+function scheduleReconnect(attempts = 1) {
   if (reconnectTimer) return;
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
-    void ensureBridge().catch((error) => log.debug("bridge reconnect failed", error));
+    void ensureBridge().catch((error) => {
+      log.debug("bridge reconnect failed", error);
+      if (attempts > 1) scheduleReconnect(attempts - 1);
+    });
   }, 2_000);
 }
 

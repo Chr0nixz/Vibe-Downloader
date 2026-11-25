@@ -282,7 +282,7 @@ describe("TaskList selection scroll (UX-17)", () => {
     renderList();
 
     await waitFor(() => expect(screen.getByText("taskList.emptySearchElsewhere")).toBeInTheDocument());
-    fireEvent.click(screen.getByRole("button", { name: "attentionCenter.viewAll" }));
+    fireEvent.click(screen.getByRole("button", { name: "taskList.viewAllTasks" }));
     expect(useTaskUIStore.getState().nav).toBe("all");
   });
 });

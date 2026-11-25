@@ -58,6 +58,7 @@ import {
   hasInlineRecovery,
   pauseWouldDiscardProgress,
   primaryRecoveryAction,
+  softDeleteConsequence,
   torrentFileSelectionRequired,
 } from "@/components/tasks/row-recovery";
 import { isSupportedLocalFile, resolveLocalFile } from "@/lib/local-file";
@@ -95,6 +96,8 @@ import {
   updateTaskTransferOptions,
 } from "@/lib/tauri";
 import { useSettingsStore } from "@/stores/settings-store";
+import type { NavFilter } from "@/stores/task-data-store";
+import { effectiveListQueryMembership, taskMatchesListQuery } from "@/stores/task-query";
 import { taskCursorInput, useTaskDataStore, useTaskUIStore } from "@/stores/task-store";
 import { UNDO_TOAST_TIMEOUT_MS, useToastStore } from "@/stores/toast-store";
 import type { Task } from "@/types/task";
@@ -183,19 +186,50 @@ const OnboardingDialog = lazy(() =>
 // Moves keyboard focus to a task row only when nothing else holds it: the
 // deleted row unmounting drops focus to <body>, and Undo pressed in a toast
 // leaves it on a button that is about to disappear. Focus in a field, a dialog,
-// or anywhere else the user put it stays where it is.
-function focusTaskRowIfFocusLost(taskId: string, { fromToast = false }: { fromToast?: boolean } = {}) {
+// or anywhere else the user put it stays where it is. `ownRowOnly` is for a row
+// that stays on screen: a button inside it that kept focus is still a good place
+// to be, so only a real loss counts. `framesToWait` covers a row that is about to
+// mount, such as after switching to a list that still has to load.
+function focusTaskRowIfFocusLost(
+  taskId: string,
+  {
+    fromToast = false,
+    ownRowOnly = false,
+    framesToWait = 0,
+  }: { fromToast?: boolean; ownRowOnly?: boolean; framesToWait?: number } = {},
+) {
   requestAnimationFrame(() => {
     requestAnimationFrame(() => {
+      const row = document.getElementById(`task-row-${taskId}`);
+      if (!row && framesToWait > 0) {
+        focusTaskRowIfFocusLost(taskId, { fromToast, ownRowOnly, framesToWait: framesToWait - 1 });
+        return;
+      }
       const active = document.activeElement;
       const lost =
         !active ||
         active === document.body ||
-        active.closest('[id^="task-row-"]') !== null ||
+        (!ownRowOnly && active.closest('[id^="task-row-"]') !== null) ||
         (fromToast && active.closest('[role="status"], [role="alert"]') !== null);
-      if (lost) document.getElementById(`task-row-${taskId}`)?.focus();
+      if (lost) row?.focus({ preventScroll: ownRowOnly });
     });
   });
+}
+
+function focusSelectedTaskRowAfterToast() {
+  const selectedId = useTaskUIStore.getState().selectedId;
+  if (selectedId) focusTaskRowIfFocusLost(selectedId, { fromToast: true });
+}
+
+/** Pages that do not show a task list, so nothing on them can show a task's row. */
+const NAVS_WITHOUT_TASK_LIST: ReadonlySet<NavFilter> = new Set(["settings", "about", "storage", "recovery", "backup"]);
+
+/** Whether the task belongs in the list on screen. Asks the query, not the loaded
+ * rows, because an action's result arrives before the list reloads. */
+function isTaskInCurrentList(task: Task): boolean {
+  const { nav, search, filters } = useTaskUIStore.getState();
+  if (NAVS_WITHOUT_TASK_LIST.has(nav)) return false;
+  return taskMatchesListQuery(task, effectiveListQueryMembership(nav, search, filters));
 }
 
 export function AppShell() {
@@ -271,13 +305,10 @@ export function AppShell() {
 
   // The attention view is an ordinary list now (one of the "Needs you" cause
   // filters), so it keeps search, sort, filters, and the details panel.
-  const taskSurfaceActive =
-    nav !== "settings" &&
-    nav !== "about" &&
-    nav !== "queue" &&
-    nav !== "storage" &&
-    nav !== "recovery" &&
-    nav !== "backup";
+  const taskSurfaceActive = nav !== "queue" && !NAVS_WITHOUT_TASK_LIST.has(nav);
+  // Settings-style pages show no task selection, so a delete key pressed there
+  // must not reach the task still selected behind them.
+  const taskSelectionOnScreen = nav !== "settings" && nav !== "about" && nav !== "storage" && nav !== "backup";
 
   const refreshTasks = useCallback(
     async (selectId?: string) => {
@@ -313,6 +344,35 @@ export function AppShell() {
     [addToast, selectTask, setTaskCursorPage, t],
   );
 
+  // An action can move its task out of the list on screen (Restart takes it out
+  // of "Needs you") or remove the button that held focus (the recovery band).
+  // Leaving selection on the hidden task would point the next Del or Mod+O at a
+  // row the user cannot see, so selection and focus pass to the neighbouring row.
+  const settleSelectionAfterAction = useCallback(
+    (task: Task, orderBefore: readonly string[]) => {
+      const ui = useTaskUIStore.getState();
+      if (NAVS_WITHOUT_TASK_LIST.has(ui.nav)) {
+        selectTask(task.id);
+        return;
+      }
+      if (isTaskInCurrentList(task)) {
+        selectTask(task.id);
+        focusTaskRowIfFocusLost(task.id, { ownRowOnly: true });
+        return;
+      }
+      if (ui.selectedId !== task.id) {
+        // The band's button was on a row other than the selected one. Selection
+        // stays put; only the focus that left with that row needs a new home.
+        if (ui.selectedId) focusTaskRowIfFocusLost(ui.selectedId, { ownRowOnly: true });
+        return;
+      }
+      const successor = selectionSuccessor(orderBefore, task.id, new Set([task.id]), new Set(ui.pendingDeleteIds));
+      selectTask(successor);
+      if (successor) focusTaskRowIfFocusLost(successor);
+    },
+    [selectTask],
+  );
+
   const runTaskAction = useCallback(
     async (
       action: () => Promise<Task | void>,
@@ -323,8 +383,10 @@ export function AppShell() {
         const result = await action();
         setError(null);
         if (result) {
+          const orderBefore = useTaskDataStore.getState().taskIds;
           upsertTask(result);
-          if (selectId) selectTask(selectId);
+          if (selectId === result.id) settleSelectionAfterAction(result, orderBefore);
+          else if (selectId) selectTask(selectId);
         } else {
           await refreshTasks(selectId);
         }
@@ -343,7 +405,52 @@ export function AppShell() {
         return false;
       }
     },
-    [addToast, refreshTasks, selectTask, setError, t, upsertTask],
+    [addToast, refreshTasks, selectTask, setError, settleSelectionAfterAction, t, upsertTask],
+  );
+
+  // Brings a task into view from a toast: All tasks always has it unless a search
+  // or filter hides it, and those are cleared only when they would.
+  const revealTask = useCallback(
+    (taskId: string) => {
+      const ui = useTaskUIStore.getState();
+      const task = useTaskDataStore.getState().taskById[taskId];
+      if (task && !taskMatchesListQuery(task, effectiveListQueryMembership("all", ui.search, ui.filters))) {
+        ui.setSearch("");
+        ui.setFilters({ fileType: "all", source: "all", failure: "all", resume: "all" });
+      }
+      setNav("all");
+      selectTask(taskId);
+      focusTaskRowIfFocusLost(taskId, { fromToast: true, framesToWait: 30 });
+    },
+    [selectTask, setNav],
+  );
+
+  const showInListAction = useCallback(
+    (taskId: string) => ({ label: t("toast.show"), onClick: () => revealTask(taskId) }),
+    [revealTask, t],
+  );
+
+  const handleTaskCreated = useCallback(
+    (task: Task, { batch = false }: { batch?: boolean } = {}) => {
+      // The dialog closes with the pointer over the list, and this row is what the
+      // user is waiting to see, so it does not wait for the pointer to leave.
+      useTaskUIStore.getState().setListPointerHold(false);
+      upsertTask(task);
+      const inList = isTaskInCurrentList(task);
+      // Selecting a task the list filters out would aim Del at a row off screen.
+      if (inList || NAVS_WITHOUT_TASK_LIST.has(useTaskUIStore.getState().nav)) selectTask(task.id);
+      // A visible new row is its own confirmation, and batch results stay listed
+      // in the dialog. Anything else would otherwise appear to do nothing.
+      if (inList || batch) return;
+      addToast({
+        tone: "info",
+        title: t("toast.taskAdded", { name: task.fileName }),
+        description: t(`task.status.${task.status}`),
+        action: showInListAction(task.id),
+        durationMs: UNDO_TOAST_TIMEOUT_MS,
+      });
+    },
+    [addToast, selectTask, showInListAction, t, upsertTask],
   );
 
   const toggleTransfer = useCallback(
@@ -735,8 +842,9 @@ export function AppShell() {
 
   // ── Soft-delete (metadata only) with undo ──
   // Hides the task immediately via pendingDeleteIds and commits the hard delete
-  // when the undo toast settles without Undo (timeout, dismiss, or clear). The
-  // toast hover/focus pause is the only clock — no separate commit timer.
+  // when the undo window ends without Undo (timeout or clear). Closing the toast
+  // only clears the notice. The toast hover/focus pause is the only clock — no
+  // separate commit timer.
   const softDelete = useCallback(
     (task: Task) => {
       const id = task.id;
@@ -774,10 +882,11 @@ export function AppShell() {
       addToast({
         tone: "info",
         title: t("toast.taskDeleted", { name: task.fileName }),
-        description: t("toast.undoHint"),
+        description: softDeleteConsequence([task], t),
         durationMs: UNDO_TOAST_TIMEOUT_MS,
         key: `soft-delete-${id}`,
         onAutoCommit: commit,
+        onHide: focusSelectedTaskRowAfterToast,
         action: {
           label: t("toast.undo"),
           onClick: undo,
@@ -832,10 +941,11 @@ export function AppShell() {
       addToast({
         tone: "info",
         title: t("toast.tasksDeleted", { count: fresh.length }),
-        description: t("toast.undoHint"),
+        description: softDeleteConsequence(fresh, t),
         durationMs: UNDO_TOAST_TIMEOUT_MS,
         key: "bulk-soft-delete",
         onAutoCommit: commit,
+        onHide: focusSelectedTaskRowAfterToast,
         action: {
           label: t("toast.undo"),
           onClick: undo,
@@ -991,9 +1101,39 @@ export function AppShell() {
         saveDir: overrides?.saveDir ?? null,
       };
 
-      void runTaskAction(() => resolveTaskAttention(input), task.id);
+      void runTaskAction(async () => {
+        const resolved = await resolveTaskAttention(input);
+        const inList = isTaskInCurrentList(resolved);
+        const showAction = inList ? undefined : showInListAction(resolved.id);
+        if (action === "restart") {
+          // Restart destroys bytes, so it always reports what happens next.
+          const queued = resolved.status === "queued";
+          addToast({
+            tone: "info",
+            title: t("toast.taskRestarted", { name: resolved.fileName }),
+            description:
+              task.totalSize > 0
+                ? t(queued ? "toast.restartQueued" : "toast.restartRunning", { total: formatBytes(task.totalSize) })
+                : t(queued ? "toast.restartQueuedUnknownSize" : "toast.restartRunningUnknownSize"),
+            action: showAction,
+            durationMs: showAction ? UNDO_TOAST_TIMEOUT_MS : undefined,
+          });
+        } else if (!inList) {
+          // The row just left the list, which alone reads as the task vanishing.
+          addToast({
+            tone: "info",
+            title: t("taskList.statusChanged", {
+              name: resolved.fileName,
+              status: t(`task.status.${resolved.status}`),
+            }),
+            action: showAction,
+            durationMs: UNDO_TOAST_TIMEOUT_MS,
+          });
+        }
+        return resolved;
+      }, task.id);
     },
-    [runTaskAction],
+    [addToast, runTaskAction, showInListAction, t],
   );
 
   const runCompletionAction = useCallback(
@@ -1575,8 +1715,15 @@ export function AppShell() {
           return;
         }
 
-        // Delete (metadata only, undoable): Del
-        if (matchesAction(event, "deleteTask", platform) && selected) {
+        // Undo the latest removal: Mod+Z, while its undo window is open. With
+        // nothing to undo the key is left alone.
+        if (matchesAction(event, "undoRemoval", platform) && useToastStore.getState().undoLatest()) {
+          event.preventDefault();
+          return;
+        }
+
+        // Delete (metadata only, undoable): Del, or ⌫ on macOS
+        if (taskSelectionOnScreen && matchesAction(event, "deleteTask", platform) && selected) {
           event.preventDefault();
           softDelete(selected);
           return;
@@ -1594,8 +1741,8 @@ export function AppShell() {
           return;
         }
 
-        // Delete task and files (irreversible, hard confirm): Shift+Del
-        if (matchesAction(event, "deleteFiles", platform) && selected) {
+        // Delete task and files (hard confirm): Shift+Del, or ⇧⌫ on macOS
+        if (taskSelectionOnScreen && matchesAction(event, "deleteFiles", platform) && selected) {
           event.preventDefault();
           setDeleteFilesTarget(selected);
           return;
@@ -1635,6 +1782,7 @@ export function AppShell() {
     setNav,
     selectAllMatching,
     softDelete,
+    taskSelectionOnScreen,
     taskSurfaceActive,
     taskIds,
     toggleTransfer,
@@ -1835,10 +1983,7 @@ export function AppShell() {
           initialBatchInput={newDownloadInitialState?.batchInput}
           onDraftStateChange={setNewDownloadDraftDirty}
           onCreateStateChange={setNewDownloadCreating}
-          onCreated={(task) => {
-            useTaskDataStore.getState().upsertTask(task);
-            selectTask(task.id);
-          }}
+          onCreated={handleTaskCreated}
         />
       </Suspense>
       {deleteFilesTarget ? (

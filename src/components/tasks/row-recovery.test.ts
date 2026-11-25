@@ -8,6 +8,7 @@ import {
   recoveryActionsForTask,
   rowShowsRetry,
   rowTransferMode,
+  softDeleteConsequence,
 } from "./row-recovery";
 
 function task(overrides: Partial<Task> = {}): Task {
@@ -122,5 +123,39 @@ describe("row recovery visibility", () => {
   it("still shows resume on paused tasks", () => {
     expect(rowTransferMode(task({ status: "paused" }))).toBe("resume");
     expect(rowShowsRetry(task({ status: "paused" }))).toBe(false);
+  });
+});
+
+describe("softDeleteConsequence", () => {
+  const t = ((key: string, values?: Record<string, unknown>) =>
+    values ? `${key} ${JSON.stringify(values)}` : key) as unknown as Parameters<typeof softDeleteConsequence>[1];
+
+  it("states the progress an unfinished task would lose", () => {
+    expect(softDeleteConsequence([{ status: "paused", downloadedBytes: 1024 }], t)).toBe(
+      'toast.undoKeepsProgress {"bytes":"1 KB"}',
+    );
+  });
+
+  it("adds up progress across a selection and ignores finished files", () => {
+    expect(
+      softDeleteConsequence(
+        [
+          { status: "downloading", downloadedBytes: 1024 },
+          { status: "failed", downloadedBytes: 1024 },
+          { status: "completed", downloadedBytes: 1024 * 1024 },
+        ],
+        t,
+      ),
+    ).toBe('toast.undoKeepsProgress {"bytes":"2 KB"}');
+  });
+
+  it("says finished files stay on disk", () => {
+    expect(softDeleteConsequence([{ status: "completed", downloadedBytes: 1024 }], t)).toBe(
+      "toast.downloadedFilesStay",
+    );
+  });
+
+  it("falls back to the plain undo hint when nothing was downloaded", () => {
+    expect(softDeleteConsequence([{ status: "queued", downloadedBytes: 0 }], t)).toBe("toast.undoHint");
   });
 });

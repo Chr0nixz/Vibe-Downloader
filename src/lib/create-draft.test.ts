@@ -4,6 +4,7 @@ import {
   applyDraftToCreateTaskInput,
   type CreateDraftShared,
   draftHashFields,
+  embeddedUrlCredentials,
   toDirectoryProbeInput,
   toImportUrlsInput,
 } from "./create-draft";
@@ -91,5 +92,28 @@ describe("FUN-17 create draft contract", () => {
     });
     expect(draftHashFields("deadbeef", "md5", false).expectedHashSha256).toBeNull();
     expect(draftHashFields("x", "sha256", true).expectedHash).toBeNull();
+  });
+});
+
+describe("embeddedUrlCredentials (SEC-18)", () => {
+  it("decodes the user name and password typed into a directory URL", () => {
+    expect(embeddedUrlCredentials("sftp://alice:s3cr%40t@files.example/pub/")).toEqual({
+      username: "alice",
+      password: "s3cr@t",
+    });
+    expect(embeddedUrlCredentials(" ftp://bob:pw@ftp.example/dir/ ")).toEqual({ username: "bob", password: "pw" });
+  });
+
+  it("returns null when the URL carries no password", () => {
+    expect(embeddedUrlCredentials("sftp://alice@files.example/pub/")).toBeNull();
+    expect(embeddedUrlCredentials("ftp://ftp.example/pub/")).toBeNull();
+    expect(embeddedUrlCredentials("not a url")).toBeNull();
+  });
+
+  it("keeps a malformed escape as typed", () => {
+    expect(embeddedUrlCredentials("sftp://alice:100%zz@files.example/")).toEqual({
+      username: "alice",
+      password: "100%zz",
+    });
   });
 });

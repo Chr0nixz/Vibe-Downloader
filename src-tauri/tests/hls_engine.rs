@@ -1966,7 +1966,17 @@ video.m3u8\n";
         ))
         .await;
 
-    let track_playlist = paths.temp.join("audio_en.m3u8").join("local.m3u8");
+    // FUN-48: the folder is the readable name plus a digest of the full URL.
+    let track_dir = std::fs::read_dir(&paths.temp)
+        .expect("staging dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("audio_en.m3u8-"))
+        })
+        .expect("external track folder");
+    let track_playlist = track_dir.join("local.m3u8");
     assert!(
         track_playlist.exists(),
         "external track playlist must be written to {:?}",
@@ -2128,7 +2138,7 @@ async fn sec11_cross_origin_segment_requests_strip_credentials() {
             let request = String::from_utf8_lossy(&buffer[..read]).to_string();
             origin_log.lock().expect("origin log lock").push(request);
             let playlist = format!(
-                "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:5.0,\n{cross_base}/seg0.ts\n#EXT-X-ENDLIST\n"
+                "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:1.0,\n{cross_base}/seg0.ts\n#EXT-X-ENDLIST\n"
             );
             let body = playlist.as_bytes();
             let response = format!(
@@ -2261,4 +2271,1035 @@ async fn request_profile_secrets_do_not_follow_cross_origin_variant_playlists() 
         assert!(!lower.contains("cookie:") && !lower.contains("x-token:"));
         assert!(lower.contains("user-agent: profileregression/1"));
     }
+}
+
+// ---------------------------------------------------------------------------
+// FUN-47: segment bodies and remux output are checked, not just exit codes.
+// ---------------------------------------------------------------------------
+
+const CHECKED_VOD_PLAYLIST: &str = "#EXTM3U\n\
+#EXT-X-VERSION:3\n\
+#EXT-X-TARGETDURATION:1\n\
+#EXT-X-MEDIA-SEQUENCE:0\n\
+#EXTINF:1.000,\n\
+seg-0.ts\n\
+#EXTINF:1.000,\n\
+seg-1.ts\n\
+#EXTINF:1.000,\n\
+seg-2.ts\n\
+#EXT-X-ENDLIST\n";
+
+/// Source frames: 3 s at 25 fps.
+const CHECKED_VOD_FRAMES: u64 = 75;
+
+/// Three one-second H.264/AAC MPEG-TS segments cut by ffmpeg's segmenter.
+fn generate_ts_segments() -> Vec<Vec<u8>> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let unique = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("time")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "vibe-hls-fun47-{}-{nanos}-{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create fixture dir");
+    let status = std::process::Command::new("ffmpeg")
+        .current_dir(&dir)
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=64x64:rate=25",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100",
+            "-t",
+            "3",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:v",
+            "libx264",
+            "-g",
+            "25",
+            "-keyint_min",
+            "25",
+            "-sc_threshold",
+            "0",
+            "-c:a",
+            "aac",
+            "-shortest",
+            "-f",
+            "segment",
+            "-segment_time",
+            "1",
+            "-segment_format",
+            "mpegts",
+            "seg-%d.ts",
+        ])
+        .status()
+        .expect("start ffmpeg TS segmenting");
+    assert!(status.success(), "ffmpeg TS segmenting failed");
+    let segments = (0..3)
+        .map(|index| std::fs::read(dir.join(format!("seg-{index}.ts"))).expect("read segment"))
+        .collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    segments
+}
+
+fn start_checked_vod_server(segments: Vec<Vec<u8>>, playlist: &'static str) -> TestServer {
+    let segments = Arc::new(segments);
+    TestServer::start(move |mut stream| {
+        let mut buffer = [0_u8; 4096];
+        let Ok(read) = stream.read(&mut buffer) else {
+            return;
+        };
+        if read == 0 {
+            return;
+        }
+        let request = String::from_utf8_lossy(&buffer[..read]);
+        let path = request
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap_or("/");
+        let segment = path
+            .strip_prefix("/seg-")
+            .and_then(|rest| rest.strip_suffix(".ts"))
+            .and_then(|index| index.parse::<usize>().ok())
+            .and_then(|index| segments.get(index));
+        let (status, content_type, body): (&str, &str, &[u8]) = match (path, segment) {
+            ("/checked.m3u8", _) => (
+                "200 OK",
+                "application/vnd.apple.mpegurl",
+                playlist.as_bytes(),
+            ),
+            (_, Some(bytes)) => ("200 OK", "video/mp2t", bytes.as_slice()),
+            _ => ("404 Not Found", "text/plain", b"not found".as_slice()),
+        };
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.write_all(body);
+    })
+}
+
+async fn run_checked_vod_task(
+    label: &str,
+    segments: Vec<Vec<u8>>,
+    playlist: &'static str,
+) -> (
+    common::TestDbGuard,
+    sqlx::SqlitePool,
+    common::TestPaths,
+    Result<(), String>,
+) {
+    let server = start_checked_vod_server(segments, playlist);
+    let (db_guard, pool) = common::test_pool(label).await;
+    let mut paths = common::TestPaths::new(label);
+    let root = paths.final_path.parent().expect("root").to_path_buf();
+    paths.temp = root.join("staging");
+    paths.final_path = root.join("checked.mp4");
+    let task = common::download_task(
+        label,
+        format!("{}/checked.m3u8", server.base_url),
+        "hls",
+        "checked.mp4",
+        0,
+        &paths,
+        true,
+    );
+    db::insert_task_record(&pool, &task).await.expect("insert");
+    let result = new_engine()
+        .download(common::headless_download_context(
+            pool.clone(),
+            task,
+            tokio_util::sync::CancellationToken::new(),
+        ))
+        .await
+        .map_err(|error| error.to_string());
+    (db_guard, pool, paths, result)
+}
+
+fn video_frame_count(path: &std::path::Path) -> u64 {
+    let output = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args([
+            "-map",
+            "0:v:0",
+            "-c",
+            "copy",
+            "-f",
+            "null",
+            "-",
+            "-progress",
+            "pipe:1",
+        ])
+        .output()
+        .expect("run ffmpeg progress probe");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("frame="))
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+async fn assert_completed_segments_stay_staged(pool: &sqlx::SqlitePool, task_id: &str) {
+    let segments = db::list_hls_segments(pool, task_id)
+        .await
+        .expect("list segments");
+    let completed: Vec<_> = segments
+        .iter()
+        .filter(|segment| segment.status == SegmentStatus::Completed)
+        .collect();
+    assert!(!completed.is_empty(), "some segments finished downloading");
+    for segment in completed {
+        assert!(
+            std::path::Path::new(&segment.local_path).exists(),
+            "completed segment {} must stay staged",
+            segment.media_sequence
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fun47_checked_hls_vod_keeps_every_frame() {
+    // FUN-47: the output check must not reject a normal TS remux.
+    if !ffmpeg_available() {
+        eprintln!("skipping FUN-47 HLS VOD test: ffmpeg not in PATH");
+        return;
+    }
+    let (_db, pool, paths, result) =
+        run_checked_vod_task("hls-fun47-ok", generate_ts_segments(), CHECKED_VOD_PLAYLIST).await;
+    result.expect("HLS VOD download completes");
+    let completed = db::get_task_record(&pool, "hls-fun47-ok")
+        .await
+        .expect("read task")
+        .expect("task exists");
+    assert_eq!(completed.status, TaskStatus::Completed);
+    assert_eq!(video_frame_count(&paths.final_path), CHECKED_VOD_FRAMES);
+    pool.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fun47_hls_html_segment_fails_the_task_and_keeps_staging() {
+    // FUN-47: a 200 response carrying an error page was accepted as a segment
+    // and the HLS demuxer then skipped it, publishing a file with a hole.
+    if !ffmpeg_available() {
+        eprintln!("skipping FUN-47 HLS HTML segment test: ffmpeg not in PATH");
+        return;
+    }
+    let mut segments = generate_ts_segments();
+    segments[1] = b"<!DOCTYPE html><html><body>403 Forbidden</body></html>".to_vec();
+    let (_db, pool, paths, result) =
+        run_checked_vod_task("hls-fun47-html", segments, CHECKED_VOD_PLAYLIST).await;
+    let error = result.expect_err("an HTML segment must fail a VOD task");
+    let payload: AppErrorPayload =
+        serde_json::from_str(&error).expect("structured hls_segment_invalid");
+    assert_eq!(payload.code, "hls_segment_invalid");
+    assert!(!paths.final_path.exists(), "nothing may be published");
+    assert_completed_segments_stay_staged(&pool, "hls-fun47-html").await;
+    pool.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fun47_unreadable_hls_segments_fail_the_output_check() {
+    // Bodies that are not markup pass the download check; ffmpeg's HLS
+    // demuxer then skips them and still exits 0. The output is a third of
+    // the playlist and must not be published.
+    if !ffmpeg_available() {
+        eprintln!("skipping FUN-47 HLS output check test: ffmpeg not in PATH");
+        return;
+    }
+    let mut segments = generate_ts_segments();
+    segments[1] = vec![0_u8; 4096];
+    segments[2] = vec![0_u8; 4096];
+    let (_db, pool, paths, result) =
+        run_checked_vod_task("hls-fun47-short", segments, CHECKED_VOD_PLAYLIST).await;
+    let error = result.expect_err("a truncated remux must not be published");
+    let payload: AppErrorPayload =
+        serde_json::from_str(&error).expect("structured hls_output_incomplete");
+    assert_eq!(payload.code, "hls_output_incomplete");
+    assert!(!paths.final_path.exists(), "nothing may be published");
+    assert_completed_segments_stay_staged(&pool, "hls-fun47-short").await;
+    pool.close().await;
+}
+
+/// IPTV-style list: `-1` is the "unknown length" convention.
+const UNKNOWN_LENGTH_PLAYLIST: &str = "#EXTM3U\n\
+#EXT-X-TARGETDURATION:1\n\
+#EXTINF:-1,Channel\n\
+seg-0.ts\n\
+#EXTINF:-1,Channel\n\
+seg-1.ts\n\
+#EXTINF:-1,Channel\n\
+seg-2.ts\n\
+#EXT-X-ENDLIST\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fun45_unknown_length_extinf_probes_and_downloads() {
+    // FUN-45: hls_m3u8 panicked on `#EXTINF:-1,`; the probe command then
+    // never replied and the new-download dialog waited forever.
+    if !ffmpeg_available() {
+        eprintln!("skipping FUN-45 HLS test: ffmpeg not in PATH");
+        return;
+    }
+    let server = start_checked_vod_server(generate_ts_segments(), UNKNOWN_LENGTH_PLAYLIST);
+    let probe = tokio::time::timeout(
+        Duration::from_secs(30),
+        new_engine().probe(new_probe_request(format!(
+            "{}/checked.m3u8",
+            server.base_url
+        ))),
+    )
+    .await
+    .expect("the probe answers")
+    .expect("an unknown-length list is playable");
+    assert_eq!(probe.protocol, "hls");
+    drop(server);
+
+    let (_db, pool, paths, result) = run_checked_vod_task(
+        "hls-fun45-unknown-length",
+        generate_ts_segments(),
+        UNKNOWN_LENGTH_PLAYLIST,
+    )
+    .await;
+    result.expect("an unknown-length list downloads");
+    assert_eq!(video_frame_count(&paths.final_path), CHECKED_VOD_FRAMES);
+    pool.close().await;
+}
+
+// ---------------------------------------------------------------------------
+// FUN-48: two selected renditions whose URLs end in the same file name.
+// ---------------------------------------------------------------------------
+
+const SAME_NAME_MASTER: &str = "#EXTM3U\n\
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,AUTOSELECT=YES,URI=\"audio/en/prog_index.m3u8\"\n\
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"Spanish\",LANGUAGE=\"es\",URI=\"audio/es/prog_index.m3u8\"\n\
+#EXT-X-STREAM-INF:BANDWIDTH=128000,AUDIO=\"aud\"\n\
+video.m3u8\n";
+
+fn rendition_playlist(seconds: u32) -> String {
+    format!(
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{seconds}\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:{seconds}.0,\na.ts\n#EXT-X-ENDLIST\n"
+    )
+}
+
+/// One AAC-in-TS segment of `seconds` length.
+fn generate_audio_ts(frequency: u32, seconds: u32) -> Vec<u8> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let unique = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let path = std::env::temp_dir().join(format!(
+        "vibe-hls-fun48-{}-{unique}-{frequency}.ts",
+        std::process::id()
+    ));
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+        ])
+        .arg(format!("sine=frequency={frequency}:sample_rate=48000"))
+        .args(["-t", &seconds.to_string(), "-c:a", "aac", "-f", "mpegts"])
+        .arg(&path)
+        .status()
+        .expect("start ffmpeg audio fixture");
+    assert!(status.success(), "ffmpeg audio fixture failed");
+    let bytes = std::fs::read(&path).expect("read audio fixture");
+    let _ = std::fs::remove_file(path);
+    bytes
+}
+
+/// `(language, seconds)` of every audio stream, read with ffmpeg alone.
+fn audio_streams(path: &std::path::Path) -> Vec<(String, f64)> {
+    let info = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-i"])
+        .arg(path)
+        .output()
+        .expect("run ffmpeg -i");
+    let languages: Vec<String> = String::from_utf8_lossy(&info.stderr)
+        .lines()
+        .filter(|line| line.contains("Stream #0:") && line.contains("Audio:"))
+        .map(|line| {
+            line.split_once('(')
+                .and_then(|(_, rest)| rest.split_once(')'))
+                .map(|(language, _)| language.to_string())
+                .unwrap_or_default()
+        })
+        .collect();
+    languages
+        .into_iter()
+        .enumerate()
+        .map(|(index, language)| {
+            let output = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .arg(path)
+                .args([
+                    "-map",
+                    &format!("0:a:{index}"),
+                    "-c",
+                    "copy",
+                    "-f",
+                    "null",
+                    "-",
+                ])
+                .args(["-progress", "pipe:1"])
+                .output()
+                .expect("run ffmpeg progress probe");
+            let seconds = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .rev()
+                .find_map(|line| line.strip_prefix("out_time_us="))
+                .and_then(|value| value.trim().parse::<f64>().ok())
+                .map_or(0.0, |micros| micros / 1_000_000.0);
+            (language, seconds)
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fun48_renditions_with_the_same_file_name_keep_their_own_content_and_language() {
+    // FUN-48: staging folders were named after the URL's last segment, so
+    // both renditions landed in `audio_prog_index.m3u8`; the second
+    // overwrote the first and both got the first track's language.
+    if !ffmpeg_available() {
+        eprintln!("skipping FUN-48 HLS rendition test: ffmpeg not in PATH");
+        return;
+    }
+    let video = Arc::new(generate_ts_segments());
+    let english = Arc::new(generate_audio_ts(440, 3));
+    let spanish = Arc::new(generate_audio_ts(880, 2));
+    let server = TestServer::start(move |mut stream| {
+        let mut buffer = [0_u8; 4096];
+        let Ok(read) = stream.read(&mut buffer) else {
+            return;
+        };
+        if read == 0 {
+            return;
+        }
+        let request = String::from_utf8_lossy(&buffer[..read]);
+        let path = request
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap_or("/")
+            .to_string();
+        let video_segment = path
+            .strip_prefix("/seg-")
+            .and_then(|rest| rest.strip_suffix(".ts"))
+            .and_then(|index| index.parse::<usize>().ok())
+            .and_then(|index| video.get(index));
+        let (status, content_type, body): (&str, &str, Vec<u8>) = match path.as_str() {
+            "/master.m3u8" => (
+                "200 OK",
+                "application/vnd.apple.mpegurl",
+                SAME_NAME_MASTER.into(),
+            ),
+            "/video.m3u8" => (
+                "200 OK",
+                "application/vnd.apple.mpegurl",
+                CHECKED_VOD_PLAYLIST.into(),
+            ),
+            "/audio/en/prog_index.m3u8" => (
+                "200 OK",
+                "application/vnd.apple.mpegurl",
+                rendition_playlist(3).into_bytes(),
+            ),
+            "/audio/es/prog_index.m3u8" => (
+                "200 OK",
+                "application/vnd.apple.mpegurl",
+                rendition_playlist(2).into_bytes(),
+            ),
+            "/audio/en/a.ts" => ("200 OK", "video/mp2t", english.to_vec()),
+            "/audio/es/a.ts" => ("200 OK", "video/mp2t", spanish.to_vec()),
+            _ => match video_segment {
+                Some(bytes) => ("200 OK", "video/mp2t", bytes.clone()),
+                None => ("404 Not Found", "text/plain", b"not found".to_vec()),
+            },
+        };
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.write_all(&body);
+    });
+
+    let engine = new_engine();
+    let probe = engine
+        .probe(new_probe_request(format!(
+            "{}/master.m3u8",
+            server.base_url
+        )))
+        .await
+        .expect("probe master");
+    let uris: Vec<String> = probe
+        .hls_audio_tracks
+        .iter()
+        .filter_map(|track| track.uri.clone())
+        .collect();
+    assert_eq!(uris.len(), 2, "both renditions are offered");
+
+    let (_db, pool) = common::test_pool("hls-fun48-renditions").await;
+    let mut paths = common::TestPaths::new("hls-fun48-renditions");
+    let root = paths.final_path.parent().expect("root").to_path_buf();
+    paths.temp = root.join("staging");
+    paths.final_path = root.join("renditions.mp4");
+    let task = common::download_task(
+        "hls-fun48-renditions",
+        format!("{}/master.m3u8", server.base_url),
+        "hls",
+        "renditions.mp4",
+        0,
+        &paths,
+        true,
+    );
+    db::insert_task_record(&pool, &task).await.expect("insert");
+    let audio_json = serde_json::to_string(&uris).expect("audio json");
+    let catalog_json = serde_json::to_string(&probe.hls_audio_tracks).expect("catalog json");
+    let staging = paths.temp.to_string_lossy();
+    db::upsert_hls_task(
+        &pool,
+        db::HlsTaskUpsert {
+            task_id: &task.id,
+            input_url: &task.url,
+            media_url: &probe.resolved_uri,
+            playlist_kind: "vod",
+            selected_bandwidth: None,
+            selected_resolution: None,
+            target_duration: 1,
+            last_media_sequence: None,
+            output_format: "mp4",
+            staging_dir: &staging,
+            selected_audio_track_uris: Some(&audio_json),
+            selected_subtitle_track_uris: None,
+            max_missing_segments: 0,
+            missing_segments_json: None,
+            selected_track_catalog_json: Some(&catalog_json),
+        },
+    )
+    .await
+    .expect("upsert selected renditions");
+
+    engine
+        .download(common::headless_download_context(
+            pool.clone(),
+            task,
+            tokio_util::sync::CancellationToken::new(),
+        ))
+        .await
+        .expect("download with two renditions");
+
+    let mut streams = audio_streams(&paths.final_path);
+    streams.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(streams.len(), 2, "two audio tracks, got {streams:?}");
+    assert_eq!(streams[0].0, "eng");
+    assert!(
+        (streams[0].1 - 3.0).abs() < 0.3,
+        "English keeps its 3 s content, got {streams:?}"
+    );
+    assert_eq!(streams[1].0, "spa");
+    assert!(
+        (streams[1].1 - 2.0).abs() < 0.3,
+        "Spanish keeps its 2 s content, got {streams:?}"
+    );
+    pool.close().await;
+}
+
+// ---------------------------------------------------------------------------
+// FUN-49: external track progress survives pause and resume.
+// ---------------------------------------------------------------------------
+
+const TRACKED_MASTER: &str = "#EXTM3U\n\
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,AUTOSELECT=YES,URI=\"audio/en.m3u8\"\n\
+#EXT-X-STREAM-INF:BANDWIDTH=128000,AUDIO=\"aud\"\n\
+video.m3u8\n";
+
+/// `count` one-second segments cut from one continuous source, so their
+/// timestamps follow on from each other. `audio_only` drops the video.
+fn generate_segment_run(count: u32, audio_only: bool) -> Vec<Vec<u8>> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let unique = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("vibe-hls-fun49-{}-{unique}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create fixture dir");
+    let mut command = std::process::Command::new("ffmpeg");
+    command
+        .current_dir(&dir)
+        .args(["-y", "-hide_banner", "-loglevel", "error"]);
+    if !audio_only {
+        command.args(["-f", "lavfi", "-i", "testsrc=size=64x64:rate=25"]);
+    }
+    command.args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"]);
+    if !audio_only {
+        command.args([
+            "-pix_fmt",
+            "yuv420p",
+            "-c:v",
+            "libx264",
+            "-g",
+            "25",
+            "-keyint_min",
+            "25",
+            "-sc_threshold",
+            "0",
+        ]);
+    }
+    let status = command
+        .args(["-t", &count.to_string(), "-c:a", "aac"])
+        .args([
+            "-f",
+            "segment",
+            "-segment_time",
+            "1",
+            "-segment_format",
+            "mpegts",
+        ])
+        .arg("part-%d.ts")
+        .status()
+        .expect("start ffmpeg segmenting");
+    assert!(status.success(), "ffmpeg segmenting failed");
+    let segments = (0..count)
+        .map(|index| std::fs::read(dir.join(format!("part-{index}.ts"))).expect("read part"))
+        .collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    segments
+}
+
+/// Media playlist over `range`; `live` omits ENDLIST.
+fn window_playlist(prefix: &str, range: std::ops::Range<usize>, live: bool) -> String {
+    let mut text = format!(
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:{}\n",
+        range.start
+    );
+    for index in range {
+        text.push_str(&format!("#EXTINF:1.0,\n{prefix}{index}.ts\n"));
+    }
+    if !live {
+        text.push_str("#EXT-X-ENDLIST\n");
+    }
+    text
+}
+
+struct TrackedServer {
+    server: TestServer,
+    /// Requests per audio segment index.
+    audio_requests: Arc<Vec<AtomicUsize>>,
+}
+
+/// Serves a master with one audio rendition. `window` picks the segment
+/// indices currently listed; `live` keeps both playlists open-ended; audio
+/// segment 1 answers slowly so a test can pause mid-track.
+fn start_tracked_server(
+    video: Vec<Vec<u8>>,
+    audio: Vec<Vec<u8>>,
+    window: Arc<Mutex<std::ops::Range<usize>>>,
+    live: bool,
+) -> TrackedServer {
+    let audio_requests: Arc<Vec<AtomicUsize>> =
+        Arc::new((0..audio.len()).map(|_| AtomicUsize::new(0)).collect());
+    let video = Arc::new(video);
+    let audio = Arc::new(audio);
+    let requests = audio_requests.clone();
+    let server = TestServer::start(move |mut stream| {
+        let mut buffer = [0_u8; 4096];
+        let Ok(read) = stream.read(&mut buffer) else {
+            return;
+        };
+        if read == 0 {
+            return;
+        }
+        let request = String::from_utf8_lossy(&buffer[..read]);
+        let path = request
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap_or("/")
+            .to_string();
+        let range = window.lock().expect("window").clone();
+        let index_of = |prefix: &str| {
+            path.strip_prefix(prefix)
+                .and_then(|rest| rest.strip_suffix(".ts"))
+                .and_then(|index| index.parse::<usize>().ok())
+        };
+        let mut delay = None;
+        let (status, content_type, body): (&str, &str, Vec<u8>) = if path == "/master.m3u8" {
+            (
+                "200 OK",
+                "application/vnd.apple.mpegurl",
+                TRACKED_MASTER.into(),
+            )
+        } else if path == "/video.m3u8" {
+            let text = window_playlist("v", range, live);
+            ("200 OK", "application/vnd.apple.mpegurl", text.into_bytes())
+        } else if path == "/audio/en.m3u8" {
+            let text = window_playlist("a", range, live);
+            ("200 OK", "application/vnd.apple.mpegurl", text.into_bytes())
+        } else if let Some(bytes) = index_of("/v").and_then(|index| video.get(index)) {
+            ("200 OK", "video/mp2t", bytes.clone())
+        } else if let Some(index) = index_of("/audio/a").filter(|index| *index < audio.len()) {
+            requests[index].fetch_add(1, Ordering::SeqCst);
+            if index == 1 && !live {
+                delay = Some(Duration::from_millis(1500));
+            }
+            ("200 OK", "video/mp2t", audio[index].clone())
+        } else {
+            ("404 Not Found", "text/plain", b"not found".to_vec())
+        };
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+        if let Some(delay) = delay {
+            std::thread::sleep(delay);
+        }
+        let _ = stream.write_all(&body);
+    });
+    TrackedServer {
+        server,
+        audio_requests,
+    }
+}
+
+/// Lines in the audio track's progress file, wherever its folder is.
+fn recorded_track_segments(staging: &std::path::Path) -> usize {
+    std::fs::read_dir(staging)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("audio_"))
+        .filter_map(|entry| std::fs::read_to_string(entry.path().join("segments.jsonl")).ok())
+        .map(|text| text.lines().count())
+        .sum()
+}
+
+async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !condition() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn tracked_task(
+    label: &str,
+    tracked: &TrackedServer,
+    playlist_kind: &str,
+) -> (
+    common::TestDbGuard,
+    sqlx::SqlitePool,
+    common::TestPaths,
+    tauri_app_lib::models::TaskRecord,
+) {
+    let base = &tracked.server.base_url;
+    let probe = new_engine()
+        .probe(new_probe_request(format!("{base}/master.m3u8")))
+        .await
+        .expect("probe master");
+    let uris: Vec<String> = probe
+        .hls_audio_tracks
+        .iter()
+        .filter_map(|track| track.uri.clone())
+        .collect();
+    let (db_guard, pool) = common::test_pool(label).await;
+    let mut paths = common::TestPaths::new(label);
+    let root = paths.final_path.parent().expect("root").to_path_buf();
+    paths.temp = root.join("staging");
+    paths.final_path = root.join("tracked.mp4");
+    let task = common::download_task(
+        label,
+        format!("{base}/master.m3u8"),
+        "hls",
+        "tracked.mp4",
+        0,
+        &paths,
+        true,
+    );
+    db::insert_task_record(&pool, &task).await.expect("insert");
+    let audio_json = serde_json::to_string(&uris).expect("audio json");
+    let catalog_json = serde_json::to_string(&probe.hls_audio_tracks).expect("catalog json");
+    let staging = paths.temp.to_string_lossy();
+    db::upsert_hls_task(
+        &pool,
+        db::HlsTaskUpsert {
+            task_id: &task.id,
+            input_url: &task.url,
+            media_url: &probe.resolved_uri,
+            playlist_kind,
+            selected_bandwidth: None,
+            selected_resolution: None,
+            target_duration: 1,
+            last_media_sequence: None,
+            output_format: "mp4",
+            staging_dir: &staging,
+            selected_audio_track_uris: Some(&audio_json),
+            selected_subtitle_track_uris: None,
+            max_missing_segments: 0,
+            missing_segments_json: None,
+            selected_track_catalog_json: Some(&catalog_json),
+        },
+    )
+    .await
+    .expect("upsert selected track");
+    (db_guard, pool, paths, task)
+}
+
+async fn resume(pool: &sqlx::SqlitePool, id: &str) -> tauri_app_lib::models::TaskRecord {
+    let paused = db::get_task_record(pool, id)
+        .await
+        .expect("read paused task")
+        .expect("paused task exists");
+    assert_eq!(paused.status, TaskStatus::Paused);
+    let no_app = Option::<tauri::AppHandle>::None;
+    state_machine::transition_task_with_runtime_state(
+        &no_app,
+        pool,
+        &paused.id,
+        TaskStatus::Downloading,
+        paused.downloaded_bytes,
+        1,
+        Some("Downloading"),
+        Some("resumed"),
+        None,
+        SegmentStatus::Pending,
+        None,
+        None,
+    )
+    .await
+    .expect("persist resume")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fun49_resumed_vod_track_reuses_finished_segments() {
+    // FUN-49: VOD track plans were not persisted and finished files were not
+    // skipped, so every resume fetched the whole track again.
+    if !ffmpeg_available() {
+        eprintln!("skipping FUN-49 VOD track test: ffmpeg not in PATH");
+        return;
+    }
+    let window = Arc::new(Mutex::new(0..3));
+    let tracked = start_tracked_server(
+        generate_segment_run(3, false),
+        generate_segment_run(3, true),
+        window,
+        false,
+    );
+    let (_db, pool, paths, task) = tracked_task("hls-fun49-vod", &tracked, "vod").await;
+
+    let engine = new_engine();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let first = tokio::spawn({
+        let engine = engine.clone();
+        let context = common::headless_download_context(pool.clone(), task, cancel.clone());
+        async move { engine.download(context).await }
+    });
+    // Segment 0 is recorded; segment 1 is still on the wire.
+    wait_until("the first track segment", || {
+        recorded_track_segments(&paths.temp) >= 1
+            && tracked.audio_requests[1].load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    cancel.cancel();
+    first
+        .await
+        .expect("join first session")
+        .expect("cancel is a clean pause");
+
+    let resumed = resume(&pool, "hls-fun49-vod").await;
+    engine
+        .download(common::headless_download_context(
+            pool.clone(),
+            resumed,
+            tokio_util::sync::CancellationToken::new(),
+        ))
+        .await
+        .expect("resumed download completes");
+
+    assert_eq!(
+        tracked.audio_requests[0].load(Ordering::SeqCst),
+        1,
+        "a finished track segment is reused from staging"
+    );
+    let streams = audio_streams(&paths.final_path);
+    assert_eq!(streams.len(), 1, "one audio track, got {streams:?}");
+    assert!(
+        (streams[0].1 - 3.0).abs() < 0.3,
+        "the whole track is present, got {streams:?}"
+    );
+    pool.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fun49_live_track_keeps_every_session_after_pause_and_resume() {
+    // FUN-49: a live track's segment list lived in memory, so a recording
+    // paused and resumed kept only the last session's audio.
+    if !ffmpeg_available() {
+        eprintln!("skipping FUN-49 live track test: ffmpeg not in PATH");
+        return;
+    }
+    let window = Arc::new(Mutex::new(0..2));
+    let tracked = start_tracked_server(
+        generate_segment_run(4, false),
+        generate_segment_run(4, true),
+        window.clone(),
+        true,
+    );
+    let (_db, pool, paths, task) = tracked_task("hls-fun49-live", &tracked, "live").await;
+
+    let engine = new_engine();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let first = tokio::spawn({
+        let engine = engine.clone();
+        let context = common::headless_download_context(pool.clone(), task, cancel.clone());
+        async move { engine.download(context).await }
+    });
+    wait_until("the first session's track segments", || {
+        recorded_track_segments(&paths.temp) >= 2
+    })
+    .await;
+    cancel.cancel();
+    first
+        .await
+        .expect("join first session")
+        .expect("cancel is a clean pause");
+
+    // The live window moves on while the recording is paused.
+    *window.lock().expect("window") = 2..4;
+    let resumed = resume(&pool, "hls-fun49-live").await;
+    let second = tokio::spawn({
+        let engine = engine.clone();
+        let pool = pool.clone();
+        async move {
+            engine
+                .download(common::headless_download_context(
+                    pool,
+                    resumed,
+                    tokio_util::sync::CancellationToken::new(),
+                ))
+                .await
+        }
+    });
+    wait_until("the second session's track segments", || {
+        recorded_track_segments(&paths.temp) >= 4
+    })
+    .await;
+    // Main segments 2 and 3 must be stored before finishing.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let completed = db::list_hls_segments(&pool, "hls-fun49-live")
+            .await
+            .expect("list segments")
+            .iter()
+            .filter(|segment| segment.status == SegmentStatus::Completed)
+            .count();
+        if completed >= 4 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "main segments 2..4");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    db::request_hls_finish(&pool, "hls-fun49-live")
+        .await
+        .expect("request finish");
+    second
+        .await
+        .expect("join second session")
+        .expect("finished recording completes");
+
+    let streams = audio_streams(&paths.final_path);
+    assert_eq!(streams.len(), 1, "one audio track, got {streams:?}");
+    assert!(
+        streams[0].1 > 3.5,
+        "audio from both sessions (4 x 1 s) is kept, got {streams:?}"
+    );
+    pool.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fun49_finishing_a_paused_recording_rebuilds_its_track() {
+    // FUN-49: track playlists were only written by a running live loop, so
+    // finishing a paused recording failed with "no local recording".
+    if !ffmpeg_available() {
+        eprintln!("skipping FUN-49 paused finish test: ffmpeg not in PATH");
+        return;
+    }
+    let window = Arc::new(Mutex::new(0..2));
+    let tracked = start_tracked_server(
+        generate_segment_run(2, false),
+        generate_segment_run(2, true),
+        window,
+        true,
+    );
+    let (_db, pool, paths, task) = tracked_task("hls-fun49-paused-finish", &tracked, "live").await;
+
+    let engine = new_engine();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let first = tokio::spawn({
+        let engine = engine.clone();
+        let context = common::headless_download_context(pool.clone(), task, cancel.clone());
+        async move { engine.download(context).await }
+    });
+    wait_until("the recorded track segments", || {
+        recorded_track_segments(&paths.temp) >= 2
+    })
+    .await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while db::list_hls_segments(&pool, "hls-fun49-paused-finish")
+        .await
+        .expect("list segments")
+        .iter()
+        .filter(|segment| segment.status == SegmentStatus::Completed)
+        .count()
+        < 2
+    {
+        assert!(std::time::Instant::now() < deadline, "main segments");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    cancel.cancel();
+    first
+        .await
+        .expect("join recording")
+        .expect("cancel is a clean pause");
+
+    db::request_hls_finish(&pool, "hls-fun49-paused-finish")
+        .await
+        .expect("request finish");
+    let resumed = resume(&pool, "hls-fun49-paused-finish").await;
+    engine
+        .download(common::headless_download_context(
+            pool.clone(),
+            resumed,
+            tokio_util::sync::CancellationToken::new(),
+        ))
+        .await
+        .expect("finishing a paused recording completes");
+    let streams = audio_streams(&paths.final_path);
+    assert_eq!(
+        streams.len(),
+        1,
+        "the recorded track is muxed, got {streams:?}"
+    );
+    assert!(
+        streams[0].1 > 1.5,
+        "both recorded track segments are kept, got {streams:?}"
+    );
+    pool.close().await;
 }

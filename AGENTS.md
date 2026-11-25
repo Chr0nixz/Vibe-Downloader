@@ -131,7 +131,7 @@ Useful implementation defaults include a 16 MiB multi-connection threshold, 4 in
 - Rust download/resume/lifecycle changes require Rust tests under `src-tauri/tests` or the relevant module tests. Frontend changes require at least `pnpm typecheck` and `pnpm test:frontend`; UI or bundling changes also require `pnpm build`.
 - Rust IPC changes require Specta regeneration and a binding review. Never hand-edit `src/generated/bindings.ts`.
 - Backend user-facing errors must be stable codes plus parameters; translate them in the frontend. Raw paths, versions, and probe details may use the diagnostic `raw` escape hatch.
-- Supported locales are `en` and `zh-CN` (stable), plus `zh-TW`, `ja`, `ko`, `ru`, and `es` (beta). Add new keys to all seven locale files, run `pnpm check:i18n`, use `TranslationKey` for keys held as data, and format dates/numbers through the application locale helpers.
+- Supported locales are `en` and `zh-CN` (stable), plus `zh-TW`, `ja`, `ko`, `ru`, and `es` (beta). Add new keys to `en` and `zh-CN`, run `pnpm check:i18n --stable-only` (the gate `verify:frontend` and CI use; plain `pnpm check:i18n` also audits the beta locales, which are updated only on request), use `TranslationKey` for keys held as data, and format dates/numbers through the application locale helpers.
 - Comments are English, concise, and explain why. Use `//!`/`///` for Rust module/item documentation, preserve existing audit tags, and write TODOs as actionable `// TODO:` or `// FIXME:` comments. Keep security, concurrency, algorithm, and sentinel-value rationale at the decision point.
 - Do not describe planned work as implemented. When reporting tests, distinguish local automation, CI, candidate-package checks, and real-environment acceptance.
 

@@ -32,6 +32,11 @@ pub fn normalized_probe_files(probe: &ProbeOutput) -> Vec<ProbedFile> {
 // Legacy temp path used before ARC-02 (`{final}.vibe-downloading`) is kept
 // resumable; the UUID-qualified temp path is used for new downloads.
 
+/// Plan one task file row per probed file, in the order of `files`.
+///
+/// FUN-44: callers rely on the order. Metalink persistence pairs manifest
+/// file `i` with row `i`, because the planned relative path (renamed,
+/// de-duplicated or sanitised) is not a reliable key back to the manifest.
 #[allow(clippy::too_many_arguments)]
 pub fn task_file_records_from_probe(
     task: &TaskRecord,

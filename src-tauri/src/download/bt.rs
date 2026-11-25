@@ -61,6 +61,10 @@ struct BtSessionEntry {
 struct BtStoragePolicy {
     shared_limiter: Arc<GlobalSpeedLimiter>,
     cancel_token: tokio_util::sync::CancellationToken,
+    /// ARC-77: applied by the storage factory of a newly created session.
+    /// Sessions are keyed per task (ARC-12) and evicted when the run that
+    /// acquired them releases them, so each run's choice reaches its factory.
+    claim: super::bt_storage::BtOutputClaim,
 }
 
 /// RAII guard that releases a BT session reference when dropped.
@@ -257,23 +261,43 @@ impl BtEngine {
                 BtStoragePolicy {
                     shared_limiter: limiter.root_limiter(),
                     cancel_token: storage_cancel.clone(),
+                    // Seeding only starts for a completed task, from its own files.
+                    claim: super::bt_storage::BtOutputClaim::ReuseExisting,
                 },
             ))
             .await?;
         let guard = SessionRefGuard::new(self.clone(), key, resources, storage_cancel);
+        // SEC-21: the cached blob is the published torrent; screen its
+        // trackers under the task policy in force now.
+        let network_policy = db::task_network_policy(&pool, &task.id).await?;
+        let source = screened_torrent_bytes(
+            blob.clone(),
+            &network_policy,
+            proxy.custom_socks5_url_with_auth().is_some(),
+        )
+        .await?;
         let prepared = async {
             let response = api
                 .api_add_torrent(
-                    AddTorrent::from_bytes(blob.clone()),
+                    source.add,
                     Some(AddTorrentOptions {
                         paused: true,
                         // Reuse verified existing files; librqbit hashes their pieces before start.
                         overwrite: true,
+                        // ARC-77: the folder the download wrote to. Without it
+                        // librqbit puts a multi-file torrent in a
+                        // `<save_dir>/<torrent name>/` sub-folder, so seeding
+                        // opened (and created) files the task never wrote and
+                        // always failed verification.
+                        output_folder: Some(task.save_dir.clone()),
                         ..Default::default()
                     }),
                 )
                 .await
-                .map_err(|e| engine_error("bt_seeding_metadata_missing", format!("{e:#}"), true))?;
+                .map_err(|e| match super::bt_storage::find_output_rejection(&e) {
+                    Some(rejection) => bt_output_rejection_error(rejection),
+                    None => engine_error("bt_seeding_metadata_missing", format!("{e:#}"), true),
+                })?;
             if !response
                 .details
                 .info_hash
@@ -473,6 +497,7 @@ impl BtEngine {
             BtStoragePolicy {
                 shared_limiter: GlobalSpeedLimiter::disabled(),
                 cancel_token: tokio_util::sync::CancellationToken::new(),
+                claim: super::bt_storage::BtOutputClaim::ReuseExisting,
             },
         )
         .await
@@ -515,6 +540,8 @@ impl BtEngine {
         let upload_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
         options.default_storage_factory = Some(
             super::bt_storage::OwnedFilesystemFactory::new(
+                PathBuf::from(&output_path),
+                storage_policy.claim,
                 storage_policy.shared_limiter,
                 self.upload_limiter.clone(),
                 upload_active.clone(),
@@ -522,12 +549,16 @@ impl BtEngine {
             )
             .boxed(),
         );
-        if let Some(proxy_url) = task_proxy_config.custom_socks5_url_with_auth() {
+        let proxied = if let Some(proxy_url) = task_proxy_config.custom_socks5_url_with_auth() {
             options.connect = Some(ConnectionOptions {
                 proxy_url: Some(proxy_url),
                 ..Default::default()
             });
-        }
+            true
+        } else {
+            false
+        };
+        apply_bt_proxy_isolation(&mut options, proxied);
         options.ratelimits = LimitsConfig {
             // F-7: Apply the global BT upload limit at session creation.
             upload_bps: None,
@@ -538,14 +569,18 @@ impl BtEngine {
         // the second concurrent task then fails with AddrInUse. Per-task
         // filenames give each session its own recorded port (explicit port is
         // left None so first bind picks a free one).
-        options.dht = Some(librqbit::DhtSessionConfig {
-            bootstrap_addrs: None,
-            port: None,
-            persistence: Some(librqbit::dht::DhtPersistenceConfig {
-                dump_interval: None,
-                config_filename: Some(std::env::temp_dir().join(dht_persistence_file_name(&key))),
-            }),
-        });
+        if !proxied {
+            options.dht = Some(librqbit::DhtSessionConfig {
+                bootstrap_addrs: None,
+                port: None,
+                persistence: Some(librqbit::dht::DhtPersistenceConfig {
+                    dump_interval: None,
+                    config_filename: Some(
+                        std::env::temp_dir().join(dht_persistence_file_name(&key)),
+                    ),
+                }),
+            });
+        }
         let session = Session::new_with_opts(PathBuf::from(&output_path), options)
             .await
             .map_err(|e| format!("Could not start BitTorrent session: {e:#}"))?;
@@ -850,6 +885,7 @@ async fn run_torrent_download(engine: BtEngine, context: DownloadContext) -> Res
 
     let session_resources = super::lifecycle::Resources::default();
     let storage_cancel = tokio_util::sync::CancellationToken::new();
+    let output_claim = bt_output_claim(&pool, &task).await?;
     let uploaded_base = db::bt_seeding_status(&pool, &task.id)
         .await?
         .map(|state| state.uploaded_bytes)
@@ -870,6 +906,7 @@ async fn run_torrent_download(engine: BtEngine, context: DownloadContext) -> Res
             BtStoragePolicy {
                 shared_limiter: speed_limiter.root_limiter(),
                 cancel_token: storage_cancel.clone(),
+                claim: output_claim,
             },
         ))
         .await?;
@@ -910,7 +947,12 @@ async fn run_torrent_download(engine: BtEngine, context: DownloadContext) -> Res
         },
     )
     .await;
-    let (add, private_flag, configured_trackers) = source_result?;
+    let LoadedTorrentSource {
+        add,
+        private: private_flag,
+        trackers: configured_trackers,
+        original_bytes,
+    } = source_result?;
     let configured_trackers_json = tracker_status_json_from_statuses(&configured_trackers)
         .or_else(|| torrent_tracker_status_json(&task.url));
     let had_file_selection = !db::list_task_file_records(&pool, &task.id)
@@ -947,9 +989,27 @@ async fn run_torrent_download(engine: BtEngine, context: DownloadContext) -> Res
     )
     .await;
     let response = metadata_result?;
+    // FUN-54: librqbit reports per-file progress in torrent order; the rows
+    // are keyed by the same sanitised path `persist_torrent_details` gives them.
+    let torrent_file_paths = torrent_files_from_details(&response.details)
+        .iter()
+        .map(|file| bt_relative_path_key(&file.relative_path))
+        .collect::<Vec<_>>();
 
     let torrent_id = TorrentIdOrHash::try_from(response.details.info_hash.as_str())
         .map_err(|e| format!("Torrent info hash is invalid: {e:#}"))?;
+    // ARC-77: storage initialisation has now created (or claimed) this task's
+    // files. Record that first, so a failure in any step below cannot make
+    // the next run treat the task's own files as someone else's.
+    let torrent_blob = match original_bytes {
+        Some(bytes) => bytes,
+        None => api
+            .mgr_handle(torrent_id)
+            .map_err(|error| error.to_string())?
+            .with_metadata(|metadata| metadata.torrent_bytes.to_vec())
+            .map_err(|error| error.to_string())?,
+    };
+    db::persist_torrent_blob(&pool, &task.id, &torrent_blob).await?;
     let selected_indices =
         match selected_torrent_indices(selected_paths.as_ref(), &response.details) {
             Ok(indices) => indices,
@@ -987,12 +1047,6 @@ async fn run_torrent_download(engine: BtEngine, context: DownloadContext) -> Res
         &configured_trackers,
     )
     .await?;
-    let torrent_blob = api
-        .mgr_handle(torrent_id)
-        .map_err(|error| error.to_string())?
-        .with_metadata(|metadata| metadata.torrent_bytes.to_vec())
-        .map_err(|error| error.to_string())?;
-    db::persist_torrent_blob(&pool, &task.id, &torrent_blob).await?;
 
     // For magnet sources, the private flag cannot be parsed before metadata is
     // fetched, and TorrentDetailsResponse does not expose it. librqbit handles
@@ -1228,7 +1282,8 @@ async fn run_torrent_download(engine: BtEngine, context: DownloadContext) -> Res
         .await?;
         // ARC-13: persist real per-file have-bytes from librqbit.
         let file_progress_changed =
-            sync_bt_task_file_progress(&pool, &task.id, &stats.file_progress).await?;
+            sync_bt_task_file_progress(&pool, &task.id, &stats.file_progress, &torrent_file_paths)
+                .await?;
         if file_progress_changed && last_file_progress_emit.elapsed() >= Duration::from_secs(2) {
             crate::events::evict_task_files_version(&task.id);
             if let Some(current) = db::get_task_record(&pool, &task.id).await? {
@@ -1398,6 +1453,18 @@ pub(super) fn torrent_runtime_error(
     Some(payload.command_error())
 }
 
+/// SEC-20: librqbit tunnels only outgoing peer TCP and HTTP trackers through
+/// SOCKS5. DHT and local service discovery would still send UDP from the
+/// real address, so both are off while a proxy is set; UDP trackers are
+/// screened out of the source in `bt_trackers`. Without peers from DHT a
+/// proxied magnet relies on its HTTP trackers for metadata.
+fn apply_bt_proxy_isolation(options: &mut SessionOptions, proxied: bool) {
+    if proxied {
+        options.dht = None;
+        options.disable_local_service_discovery = true;
+    }
+}
+
 fn sync_session_download_limit(api: &Api, limit_bps: Option<i64>) {
     let limits = &api.session().ratelimits;
     let limit = non_zero_u32(limit_bps);
@@ -1551,6 +1618,9 @@ async fn wait_for_torrent_metadata(
         tokio::select! {
             result = &mut add_torrent => {
                 return result.map_err(|error| {
+                    if let Some(rejection) = super::bt_storage::find_output_rejection(&error) {
+                        return bt_output_rejection_error(rejection);
+                    }
                     crate::download::error::engine_error(
                         "bt_metadata_failed",
                         format!("Could not add torrent: {error:#}"),
@@ -1587,6 +1657,35 @@ async fn wait_for_torrent_metadata(
             }
         }
     }
+}
+
+/// ARC-77: a task whose torrent was added before owns the files at its
+/// torrent paths; any other task must claim them as new files.
+///
+/// The cached torrent blob is written as soon as an add succeeds (and was
+/// written by every earlier version after its first add), so it marks a task
+/// whose storage already ran. Downloaded bytes cover tasks from versions that
+/// predate the blob. A task that only ever created empty files without
+/// either marker conflicts with itself once; the user can remove those files.
+async fn bt_output_claim(
+    pool: &sqlx::SqlitePool,
+    task: &crate::models::TaskRecord,
+) -> Result<super::bt_storage::BtOutputClaim, String> {
+    let has_blob = db::bt_seeding_state(pool, &task.id)
+        .await?
+        .and_then(|state| state.torrent_blob)
+        .is_some_and(|blob| !blob.is_empty());
+    Ok(if has_blob || task.downloaded_bytes > 0 {
+        super::bt_storage::BtOutputClaim::ReuseExisting
+    } else {
+        super::bt_storage::BtOutputClaim::ClaimNewFiles
+    })
+}
+
+fn bt_output_rejection_error(rejection: &super::bt_storage::BtOutputRejection) -> String {
+    // Not recoverable by retrying: the user has to move the existing file,
+    // pick another folder, or (for an unsafe path) not use this torrent.
+    engine_error(rejection.code, rejection.to_string(), false)
 }
 
 fn torrent_should_start_paused(selected_paths: Option<&HashSet<String>>) -> bool {
@@ -1860,13 +1959,13 @@ fn tracker_status_json_from_statuses(trackers: &[TorrentTrackerStatus]) -> Optio
     }
 }
 
-/// ARC-13: map librqbit file_progress indices onto persisted task_files rows
-/// (same order as `torrent_files_from_details` / insert). Returns whether any
-/// selected file byte count changed.
+/// ARC-13 / FUN-54: map librqbit's per-file progress onto persisted
+/// task_files rows. Returns whether any selected file byte count changed.
 async fn sync_bt_task_file_progress(
     pool: &sqlx::SqlitePool,
     task_id: &str,
     file_progress: &[u64],
+    torrent_file_paths: &[String],
 ) -> Result<bool, String> {
     if file_progress.is_empty() {
         return Ok(false);
@@ -1875,7 +1974,12 @@ async fn sync_bt_task_file_progress(
     if files.is_empty() {
         return Ok(false);
     }
-    let updates = bt_file_progress_updates(&files, file_progress, TaskStatus::Downloading);
+    let updates = bt_file_progress_updates(
+        &files,
+        file_progress,
+        torrent_file_paths,
+        TaskStatus::Downloading,
+    );
     if updates.is_empty() {
         return Ok(false);
     }
@@ -1883,15 +1987,31 @@ async fn sync_bt_task_file_progress(
     Ok(true)
 }
 
+/// The key a torrent file's row is stored under (`task_file_record_from_probed_file`).
+fn bt_relative_path_key(path: &str) -> String {
+    sanitize_relative_path(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// FUN-54: `file_progress[i]` belongs to torrent file `i`, whose row is found
+/// by its path. Rows are listed by `relative_path`, so pairing by position
+/// gave a torrent ordered `[z.bin, a.bin]` each other's byte counts and
+/// completion state until the task finished.
 fn bt_file_progress_updates(
     files: &[TaskFileRecord],
     file_progress: &[u64],
+    torrent_file_paths: &[String],
     status: TaskStatus,
 ) -> Vec<(String, i64, TaskStatus)> {
+    let rows = files
+        .iter()
+        .map(|file| (file.relative_path.as_str(), file))
+        .collect::<HashMap<_, _>>();
     let mut updates = Vec::new();
-    for (index, file) in files.iter().enumerate() {
-        let Some(&have_bytes) = file_progress.get(index) else {
-            break;
+    for (path, &have_bytes) in torrent_file_paths.iter().zip(file_progress) {
+        let Some(file) = rows.get(path.as_str()) else {
+            continue;
         };
         let downloaded = i64::try_from(have_bytes).unwrap_or(i64::MAX);
         if downloaded == file.downloaded_bytes {
@@ -2082,6 +2202,65 @@ async fn add_torrent_source(
         &[],
     )
     .await
+    .map(|source| (source.add, source.private, source.trackers))
+}
+
+/// A torrent source ready for librqbit, with its trackers screened (SEC-21).
+struct LoadedTorrentSource {
+    add: AddTorrent<'static>,
+    private: Option<bool>,
+    trackers: Vec<TorrentTrackerStatus>,
+    /// The `.torrent` as published, before screening. It is cached for
+    /// seeding, which screens again under the policy in force at that time,
+    /// so a tracker dropped by a passing DNS failure is not lost for good.
+    original_bytes: Option<Vec<u8>>,
+}
+
+/// SEC-21 / SEC-20: drop trackers the task policy refuses (and UDP trackers
+/// behind a SOCKS5 proxy) from a `.torrent` before librqbit announces to them.
+async fn screened_torrent_bytes(
+    bytes: Vec<u8>,
+    network_policy: &crate::download::network_policy::NetworkPolicy,
+    proxied: bool,
+) -> Result<LoadedTorrentSource, String> {
+    let private = parse_torrent_private_flag(&bytes);
+    let announced = tracker_statuses_from_torrent_bytes(&bytes)
+        .into_iter()
+        .map(|status| status.url)
+        .collect::<Vec<_>>();
+    let screened =
+        super::bt_trackers::screen_trackers(announced.clone(), network_policy, proxied).await;
+    let rewritten =
+        super::bt_trackers::torrent_with_trackers(&bytes, &announced, &screened.allowed)?;
+    Ok(LoadedTorrentSource {
+        add: AddTorrent::from_bytes(rewritten),
+        private,
+        trackers: screened_tracker_statuses(&screened),
+        original_bytes: Some(bytes),
+    })
+}
+
+fn screened_tracker_statuses(
+    screened: &super::bt_trackers::ScreenedTrackers,
+) -> Vec<TorrentTrackerStatus> {
+    let updated_at = crate::models::task::now_iso();
+    screened
+        .allowed
+        .iter()
+        .map(|url| configured_tracker_status(url.clone(), &updated_at))
+        .chain(
+            screened
+                .blocked
+                .iter()
+                .map(|(url, reason)| TorrentTrackerStatus {
+                    url: url.clone(),
+                    status: "blocked".to_string(),
+                    source: "blocked".to_string(),
+                    updated_at: Some(updated_at.clone()),
+                    last_error: Some((*reason).to_string()),
+                }),
+        )
+        .collect()
 }
 
 async fn add_torrent_source_with_policy(
@@ -2090,14 +2269,24 @@ async fn add_torrent_source_with_policy(
     factory: &crate::download::net_factory::NetworkClientFactory,
     network_policy: &crate::download::network_policy::NetworkPolicy,
     request_headers: &[(String, String)],
-) -> Result<(AddTorrent<'static>, Option<bool>, Vec<TorrentTrackerStatus>), String> {
+) -> Result<LoadedTorrentSource, String> {
     let trimmed = uri.trim();
+    // SEC-20: librqbit sends only peer TCP and HTTP trackers through SOCKS5.
+    let proxied = proxy_config.custom_socks5_url_with_auth().is_some();
     if trimmed.starts_with("magnet:") {
-        return Ok((
-            AddTorrent::from_url(trimmed.to_string()),
-            None,
-            tracker_statuses_from_magnet(trimmed),
-        ));
+        let announced = tracker_statuses_from_magnet(trimmed)
+            .into_iter()
+            .map(|status| status.url)
+            .collect::<Vec<_>>();
+        let screened =
+            super::bt_trackers::screen_trackers(announced, network_policy, proxied).await;
+        let magnet = super::bt_trackers::magnet_with_trackers(trimmed, &screened.allowed)?;
+        return Ok(LoadedTorrentSource {
+            add: AddTorrent::from_url(magnet),
+            private: None,
+            trackers: screened_tracker_statuses(&screened),
+            original_bytes: None,
+        });
     }
 
     let parsed = Url::parse(trimmed).map_err(|_| "Torrent URL is invalid.".to_string())?;
@@ -2123,11 +2312,7 @@ async fn add_torrent_source_with_policy(
             )
             .await
             {
-                Ok(bytes) => {
-                    let private = parse_torrent_private_flag(&bytes);
-                    let trackers = tracker_statuses_from_torrent_bytes(&bytes);
-                    Ok((AddTorrent::from_bytes(bytes), private, trackers))
-                }
+                Ok(bytes) => screened_torrent_bytes(bytes, network_policy, proxied).await,
                 Err(error) => Err(bt_torrent_fetch_failed(error)),
             }
         }
@@ -2138,12 +2323,10 @@ async fn add_torrent_source_with_policy(
             let bytes = tokio::fs::read(&path)
                 .await
                 .map_err(|e| format!("Could not read torrent file {}: {e}", path.display()))?;
-            // Parse the private flag from the torrent's info dict so it can be
+            // The private flag is parsed from the info dict so it can be
             // persisted accurately. librqbit handles DHT/PEX disabling internally
             // based on this flag, but TorrentDetailsResponse does not expose it.
-            let private = parse_torrent_private_flag(&bytes);
-            let trackers = tracker_statuses_from_torrent_bytes(&bytes);
-            Ok((AddTorrent::from_bytes(bytes), private, trackers))
+            screened_torrent_bytes(bytes, network_policy, proxied).await
         }
         scheme => Err(format!(
             "The {scheme} protocol is not supported for torrent tasks."
@@ -2435,6 +2618,52 @@ mod tests {
         assert_ne!(a, b);
         assert!(a.contains("task:task-a"));
         assert!(b.contains("task:task-b"));
+    }
+
+    #[tokio::test]
+    async fn sec20_socks5_sessions_run_without_dht_or_local_discovery() {
+        let _guard = BT_TEST_LOCK.lock().await;
+        let engine = bt_test_engine();
+        let temp_dir = std::env::temp_dir().join(format!("vibe-bt-sec20-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let folder = temp_dir.to_str().unwrap().to_string();
+        let socks5 = crate::proxy::ResolvedProxyConfig {
+            mode: crate::proxy::AppProxyMode::Custom,
+            url: Some("socks5://127.0.0.1:1".into()),
+            no_proxy: None,
+            username: None,
+            password: None,
+        };
+
+        let (proxied, _) = engine
+            .api_for_output_folder(&folder, "task-sec20-proxied", None, None, &socks5)
+            .await
+            .expect("proxied session");
+        let (direct, _) = engine
+            .api_for_output_folder(
+                &folder,
+                "task-sec20-direct",
+                None,
+                None,
+                &crate::proxy::ResolvedProxyConfig::default(),
+            )
+            .await
+            .expect("direct session");
+
+        // DHT would answer and announce from the real address.
+        assert!(proxied.session().get_dht().is_none());
+        assert!(direct.session().get_dht().is_some());
+        // librqbit has no accessor for LSD; the option itself is checked.
+        let mut options = SessionOptions::default();
+        apply_bt_proxy_isolation(&mut options, true);
+        assert!(options.dht.is_none() && options.disable_local_service_discovery);
+        let mut options = SessionOptions::default();
+        apply_bt_proxy_isolation(&mut options, false);
+        assert!(options.dht.is_some() && !options.disable_local_service_discovery);
+
+        proxied.session().stop().await;
+        direct.session().stop().await;
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[tokio::test]
@@ -2733,12 +2962,45 @@ mod tests {
                 content_type: None,
             },
         ];
-        let updates = bt_file_progress_updates(&files, &[40, 200], TaskStatus::Downloading);
+        let paths = ["a.bin".to_string(), "b.bin".to_string()];
+        let updates = bt_file_progress_updates(&files, &[40, 200], &paths, TaskStatus::Downloading);
         assert_eq!(updates.len(), 2);
         assert_eq!(updates[0], ("f1".into(), 40, TaskStatus::Downloading));
         assert_eq!(updates[1], ("f2".into(), 200, TaskStatus::Completed));
         let sum: i64 = updates.iter().map(|(_, bytes, _)| *bytes).sum();
         assert_eq!(sum, 240);
+    }
+
+    #[test]
+    fn fun54_progress_follows_torrent_order_not_row_order() {
+        let row = |id: &str, path: &str, size: i64| TaskFileRecord {
+            id: id.into(),
+            task_id: "t1".into(),
+            relative_path: path.into(),
+            file_name: path.rsplit('/').next().unwrap().into(),
+            save_dir: "/tmp".into(),
+            temp_path: None,
+            final_path: None,
+            total_size: size,
+            downloaded_bytes: 0,
+            selected: true,
+            status: TaskStatus::Downloading,
+            content_type: None,
+        };
+        // Rows come back sorted by relative_path; the torrent lists z first.
+        let files = vec![row("a", "dir/a.bin", 100), row("z", "z.bin", 10)];
+        let torrent_order = ["z.bin".to_string(), "dir/a.bin".to_string()];
+        let updates =
+            bt_file_progress_updates(&files, &[10, 40], &torrent_order, TaskStatus::Downloading);
+        assert_eq!(
+            updates,
+            [
+                ("z".to_string(), 10, TaskStatus::Completed),
+                ("a".to_string(), 40, TaskStatus::Downloading),
+            ]
+        );
+        // The key matches what persistence stores for a raw torrent path.
+        assert_eq!(bt_relative_path_key("dir\\a.bin"), "dir/a.bin");
     }
 
     /// Single-file torrent with a real 20-byte pieces field — the shape

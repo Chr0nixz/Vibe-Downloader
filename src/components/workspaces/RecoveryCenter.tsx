@@ -310,7 +310,7 @@ export function RecoveryCenter({
                         ) : null}
                       </div>
                       {/* UX-18: list/listitem semantics with container key
-                          handling, same as TaskList/QueueCenter/AttentionCenter. */}
+                          handling, same as TaskList/QueueCenter. */}
                       {/* biome-ignore lint/a11y/useSemanticElements: keep parity with the other workspace list containers. */}
                       <div
                         role="list"

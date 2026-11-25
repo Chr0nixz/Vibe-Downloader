@@ -49,6 +49,7 @@ import {
   applyDraftToCreateTaskInput,
   type CreateDraftShared,
   draftHashFields,
+  embeddedUrlCredentials,
   toDirectoryProbeInput,
   toImportUrlsInput,
   toProbeTaskInput,
@@ -382,7 +383,7 @@ export function NewDownloadDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onCloseAutoFocus?: (event: Event) => void;
-  onCreated: (task: Task) => void;
+  onCreated: (task: Task, options?: { batch?: boolean }) => void;
   initialUrl?: string;
   initialBatchInput?: string;
   initialSourceId?: string;
@@ -1027,7 +1028,7 @@ export function NewDownloadDialog({
               )
             : [...history, { id: crypto.randomUUID(), result }],
         );
-        for (const item of result.items) if (item.task) onCreated(normalizeTask(item.task));
+        for (const item of result.items) if (item.task) onCreated(normalizeTask(item.task), { batch: true });
         if (!action && version === batchInputVersion.current) {
           changeBatchInput(removeCreatedBatchLines(input, result));
         } else if (action?.allowDuplicate && version === batchInputVersion.current) {
@@ -1199,7 +1200,10 @@ export function NewDownloadDialog({
           <DialogDescription className="sr-only">{t("newDownload.description")}</DialogDescription>
         </DialogHeader>
         <form className="flex min-h-0 flex-1 flex-col overflow-hidden" onSubmit={submit}>
-          <DialogBody className="flex flex-col gap-3 py-4">
+          {/* This body scrolls, so nothing in it should ever shrink: an
+              overflow-hidden child has no min-content floor and collapsed to 2px
+              (the probe card) as soon as the options below it opened. */}
+          <DialogBody className="flex flex-col gap-3 py-4 *:shrink-0">
             {/* Mode segmented control: Single vs Batch. Promotes the batch
                 textarea out of the Advanced section so the two task-creation
                 paths are equally reachable. */}
@@ -1393,6 +1397,15 @@ export function NewDownloadDialog({
                           disabled={!entry.probableFileUrl}
                           onClick={() => {
                             if (entry.probableFileUrl) {
+                              // SEC-18: candidates never carry a password. Credentials typed
+                              // into the directory URL move to the credential fields so the
+                              // file task still authenticates.
+                              const embedded = useCredentials ? null : embeddedUrlCredentials(url);
+                              if (embedded) {
+                                setUsername(embedded.username);
+                                setPassword(embedded.password);
+                                setUseCredentials(true);
+                              }
                               changeUrl(entry.probableFileUrl);
                               setRemoteDirectoryProbe(null);
                             }
@@ -1763,23 +1776,6 @@ export function NewDownloadDialog({
                     id="new-download-advanced-options"
                     className="flex flex-col gap-3 rounded-md border border-border-subtle bg-surface-root/30 p-3"
                   >
-                    {hasRequestProfile ||
-                    (/^https?:\/\//i.test(url.trim()) &&
-                      !isTorrentProbe &&
-                      !/\.torrent(?:[?#].*)?$/i.test(url.trim())) ? (
-                      <RequestProfileFields
-                        idPrefix="new-download-request"
-                        value={requestProfile}
-                        disabled={submitting}
-                        onChange={(next) => {
-                          invalidateProbe();
-                          setProbeUrl("");
-                          setRequestProfile(next);
-                          setDuplicateOverrideAvailable(false);
-                          clearFormError();
-                        }}
-                      />
-                    ) : null}
                     {/* Credentials sit behind the Advanced gate like every other
                     override: most URLs are public, and probe failures that need
                     auth surface the denied hint above. The underlying state is
@@ -1968,6 +1964,25 @@ export function NewDownloadDialog({
                         </span>
                       </span>
                     </label>
+                    {/* Last on purpose: it is the tallest and least used block,
+                        and first place pushed Checksum and Priority off screen. */}
+                    {hasRequestProfile ||
+                    (/^https?:\/\//i.test(url.trim()) &&
+                      !isTorrentProbe &&
+                      !/\.torrent(?:[?#].*)?$/i.test(url.trim())) ? (
+                      <RequestProfileFields
+                        idPrefix="new-download-request"
+                        value={requestProfile}
+                        disabled={submitting}
+                        onChange={(next) => {
+                          invalidateProbe();
+                          setProbeUrl("");
+                          setRequestProfile(next);
+                          setDuplicateOverrideAvailable(false);
+                          clearFormError();
+                        }}
+                      />
+                    ) : null}
                   </div>
                 ) : null}
               </>

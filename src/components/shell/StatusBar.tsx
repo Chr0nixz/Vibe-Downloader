@@ -187,10 +187,9 @@ export function StatusBar({
         <span className="flex shrink-0 items-center justify-end gap-1 sm:gap-2">
           {updateVersion ? (
             <>
-              {/* Full banner from `sm` up; below `sm` the text would overflow the
-                  480px bar, so the narrow tier gets icon-only controls instead of
-                  losing update visibility entirely. */}
-              <span className="hidden items-center gap-2 sm:flex">
+              {/* The full banner needs a wide bar; narrower ones get icon-only
+                  controls instead of losing update visibility entirely. */}
+              <span className="hidden items-center gap-2 lg:flex">
                 <span className="truncate text-accent-primary">
                   {t("statusBar.updateAvailable", { version: updateVersion })}
                 </span>
@@ -222,7 +221,7 @@ export function StatusBar({
                   </Tooltip>
                 ) : null}
               </span>
-              <span className="flex items-center gap-1 sm:hidden">
+              <span className="flex items-center gap-1 lg:hidden">
                 <Tooltip>
                   <TooltipTrigger asChild>
                     <Button
@@ -260,12 +259,12 @@ export function StatusBar({
             </>
           ) : error ? (
             <>
-              <span className="hidden truncate text-status-danger sm:inline" title={error}>
+              <span className="hidden truncate text-status-danger md:inline" title={error}>
                 {t("statusBar.updateFailed")}
               </span>
               {/* Narrow-tier text would overflow; a labelled icon keeps the
                   failure state announced instead of silently hidden. */}
-              <span role="img" aria-label={t("statusBar.updateFailed")} title={error} className="shrink-0 sm:hidden">
+              <span role="img" aria-label={t("statusBar.updateFailed")} title={error} className="shrink-0 md:hidden">
                 <AlertTriangle className="h-3.5 w-3.5 text-status-danger" aria-hidden />
               </span>
             </>
@@ -362,12 +361,12 @@ function ActivitySentence({ active, queued, speed }: { active: number; queued: n
       {/* Live marker: present only while something transfers, in the energy
           hue DESIGN.md reserves for active speed. The sentence beside it is
           the accessible equivalent. */}
-      <span aria-hidden className="live-dot mr-2 h-1.5 w-1.5 shrink-0 rounded-full bg-accent-energy max-sm:hidden" />
-      <span className="min-w-0 truncate max-sm:sr-only">{withSpeedSlot(before, after, speedLabel)}</span>
-      {/* A phone-width bar truncated the sentence right before the speed, the
-          one number worth keeping; it shows icon + speed and leaves the
-          sentence to screen readers. */}
-      <span className="flex items-center gap-1 sm:hidden" aria-hidden>
+      <span aria-hidden className="live-dot mr-2 h-1.5 w-1.5 shrink-0 rounded-full bg-accent-energy max-md:hidden" />
+      <span className="flex min-w-0 items-baseline max-md:sr-only">{withSpeedSlot(before, after, speedLabel)}</span>
+      {/* A narrow bar has no room for the sentence around the speed, the one
+          number worth keeping; it shows icon + speed and leaves the sentence
+          to screen readers. */}
+      <span className="flex items-center gap-1 md:hidden" aria-hidden>
         <ArrowDownToLine className="h-3.5 w-3.5 shrink-0 text-accent-primary" />
         <span className="font-mono font-semibold tabular-nums text-accent-primary">{speedLabel}</span>
       </span>
@@ -377,12 +376,14 @@ function ActivitySentence({ active, queued, speed }: { active: number; queued: n
 
 function withSpeedSlot(before: string | undefined, after: string | undefined, speed: string): ReactNode {
   // A mocked or missing translation has no slot; show it as-is.
-  if (after === undefined) return before;
+  if (after === undefined) return <span className="min-w-0 truncate">{before}</span>;
+  // When the bar is short of room the words give way first, so the sentence
+  // never cuts off right before the speed.
   return (
     <>
-      {before}
-      <span className="inline-block min-w-[8ch] font-mono font-semibold tabular-nums text-accent-primary">{speed}</span>
-      {after}
+      <span className="min-w-0 truncate whitespace-pre">{before}</span>
+      <span className="min-w-[8ch] shrink-0 font-mono font-semibold tabular-nums text-accent-primary">{speed}</span>
+      {after ? <span className="min-w-0 truncate whitespace-pre">{after}</span> : null}
     </>
   );
 }
@@ -491,8 +492,9 @@ function HealthChip({
 }) {
   const className = cn(
     // 32px: DESIGN.md's floor for dense desktop targets, and these chips are
-    // the only always-visible failure signal.
-    "h-8 min-w-0 shrink-0 gap-1 px-1.5 font-medium",
+    // the only always-visible failure signal. They may shorten, never below
+    // the icon and the count the label starts with.
+    "h-8 min-w-11 shrink gap-1 px-1.5 font-medium",
     tone === "danger"
       ? "text-status-danger hover:bg-status-danger/10 hover:text-status-danger"
       : tone === "warning"
@@ -504,8 +506,8 @@ function HealthChip({
       <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden />
       {/* The narrow bar keeps the icon and number; the sentence returns
           once there is room for it. */}
-      <span className="font-mono tabular-nums sm:hidden">{count}</span>
-      <span className="hidden truncate sm:inline">{label}</span>
+      <span className="font-mono tabular-nums md:hidden">{count}</span>
+      <span className="hidden truncate md:inline">{label}</span>
     </>
   );
   return (

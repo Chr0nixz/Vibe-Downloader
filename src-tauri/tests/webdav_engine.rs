@@ -90,6 +90,29 @@ impl WebDavHandlerState {
     }
 }
 
+/// FUN-43 / FUN-51: a PROPFIND listing with an entity-escaped `href`, a
+/// character reference, and a raw `%` before a multibyte character in a
+/// `displayname` (which used to panic the directory probe).
+const FUN51_LISTING: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:">
+  <d:response>
+    <d:href>/listing/</d:href>
+    <d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/listing/100%25%E5%AE%8C%E6%88%90.txt</d:href>
+    <d:propstat><d:prop>
+      <d:displayname>100%完成.txt</d:displayname>
+      <d:getcontentlength>7</d:getcontentlength>
+    </d:prop></d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/listing/Tom%20&amp;%20Jerry.mkv</d:href>
+    <d:propstat><d:prop><d:displayname>Tom &amp; Jerry &#8212; S01.mkv</d:displayname></d:prop></d:propstat>
+  </d:response>
+</d:multistatus>
+"#;
+
 fn start_test_server(state: WebDavHandlerState) -> TestServer {
     TestServer::start(move |mut stream| {
         handle_connection(&mut stream, state.clone());
@@ -161,6 +184,13 @@ fn handle_connection(stream: &mut TcpStream, state: WebDavHandlerState) {
             true,
             "resume.bin",
             true,
+        ),
+        "/listing/" if method == "PROPFIND" => write_response(
+            stream,
+            207,
+            &[("Content-Type", "application/xml; charset=utf-8")],
+            FUN51_LISTING.as_bytes(),
+            false,
         ),
         "/missing" => write_response(stream, 404, &[], b"not found", false),
         "/forbidden" => write_response(stream, 403, &[], b"forbidden", false),
@@ -599,6 +629,37 @@ async fn probe_fails_when_server_returns_401_with_stable_code() {
     let payload: AppErrorPayload =
         serde_json::from_str(&error.to_string()).expect("structured http_denied");
     assert_eq!(payload.code, "http_denied");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fun51_directory_probe_survives_raw_percent_display_names() {
+    use tauri_app_lib::download::probe_webdav_directory_url;
+
+    let server = start_test_server(WebDavHandlerState::new());
+    let url = webdav_url(&server, "/listing/");
+    let factory = tauri_app_lib::download::NetworkClientFactory::new();
+    let client = factory
+        .client_for(&tauri_app_lib::proxy::ResolvedProxyConfig::default())
+        .await
+        .expect("client");
+    let probe = probe_webdav_directory_url(&client, &url, None)
+        .await
+        .expect("directory probe must not panic on a raw % display name");
+
+    let names = probe
+        .entries
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["100%完成.txt", "Tom & Jerry \u{2014} S01.mkv"]);
+    assert_eq!(probe.entries[0].size.as_deref(), Some("7"));
+    assert!(
+        probe.entries[1]
+            .href
+            .ends_with("/listing/Tom%20&%20Jerry.mkv"),
+        "FUN-43: the href must keep the text on both sides of &amp;, got {}",
+        probe.entries[1].href
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

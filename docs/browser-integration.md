@@ -99,25 +99,26 @@ Native host 二进制名为 `vibe-native-host`。
 
 1. 浏览器通过 Native Messaging 向 host 发送 payload。
 2. Host 校验 payload 版本、action、browser、URL scheme 和内嵌凭据。
-3. Host 将 payload 写入 handoff JSON 文件。
+3. Host 将 payload 写入 handoff JSON 文件：位于每用户私有目录，文件创建即仅本人可读写；转发的请求头（捕获构建中的 Cookie）不写入文件（`SEC-24`、`SEC-26`）。
 4. Host 启动 `vibe-downloader --browser-handoff-file <path>`。
 5. 如果应用已运行，Tauri single-instance 插件把参数转发给现有实例。
 6. 应用读取 handoff 文件，创建任务，聚焦主窗口，成功后删除 handoff 文件。
 
 实时 bridge 工作流程：
 
-1. 扩展通过 Native Messaging 发送 `bootstrap`。
-2. Host 启动或唤醒桌面应用。
-3. 应用启动本地 WebSocket bridge，并写入临时 bootstrap 文件。
-4. Host 返回 `wsUrl` 和一次性 token。
-5. 扩展连接 WebSocket，订阅任务状态，并通过 bridge 创建下载任务或同步捕获设置。
+1. 应用启动时开启本地 WebSocket bridge，在每用户私有目录写入 bootstrap 文件（`wsUrl`、token、server key、进程号），退出时删除。
+2. 扩展通过 Native Messaging 发送 `bootstrap`。
+3. Host 只读取正在运行的应用写入的 bootstrap 文件；应用未运行，或文件属于已退出的进程时，返回 `unavailable`。Host 不会为 bootstrap 启动或聚焦应用，应用只在交接下载时启动（`UX-52`）。
+4. Host 返回 `wsUrl`、token 与 server key。
+5. 扩展带 token 与一次性随机数连接 WebSocket。应用的第一条消息必须是用 server key 对该随机数计算的 HMAC-SHA256 证明；验证通过前扩展不发送任何请求，验证失败或超时则关闭连接，交接改走 Native Messaging（`SEC-24`）。server key 不经过 WebSocket，因此占用旧端口的进程即使收到 token 也无法通过验证。
+6. 验证通过后，扩展订阅任务状态，并通过 bridge 创建下载任务或同步捕获设置。
 
 Native host 不向 stdout 写诊断日志，因为 stdout 属于 Native Messaging 协议。日志见 [debug-logging.md](debug-logging.md)。
 
 开发环境变量：
 
 - `VIBE_DOWNLOADER_APP_EXE`：桌面应用可执行文件绝对路径。
-- `VIBE_DOWNLOADER_HANDOFF_DIR`：handoff JSON 文件写入目录。
+- `VIBE_DOWNLOADER_HANDOFF_DIR`：handoff JSON 文件写入目录。默认为系统临时目录下的 `vibe-downloader-<uid>/handoff`（Windows 为 `vibe-downloader\handoff`），bootstrap 文件位于其上一级目录。
 
 ## 安装 Native Messaging manifest
 

@@ -72,6 +72,8 @@ tauri-plugin-single-instance = "2"
 tauri-plugin-notification = "2.3.3"
 tauri-plugin-autostart = "2.5.1"
 sha2 = "0.11"
+# SEC-24: the browser bridge proves its identity to the extension with HMAC-SHA256.
+hmac = "0.13"
 sha1 = "0.11"
 md-5 = "0.11"
 hex = "0.4"

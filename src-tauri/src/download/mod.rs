@@ -2,6 +2,7 @@ pub mod artifacts;
 mod bt;
 mod bt_seeding;
 mod bt_storage;
+mod bt_trackers;
 pub(crate) mod checksum;
 mod dash;
 pub(crate) mod diagnostics;
@@ -14,6 +15,7 @@ mod hls;
 mod http;
 pub mod lifecycle;
 mod manifest_classify;
+mod media_check;
 mod media_subtitles;
 mod metalink;
 pub(crate) mod net_factory;
@@ -27,15 +29,20 @@ mod speed;
 pub mod ssrf;
 pub mod url_classify;
 pub(crate) mod webdav;
+mod xml_text;
 
 pub use bt::BtEngine;
 pub use bt_seeding::BtSeedingManager;
 pub use dash::DashEngine;
+pub(crate) use engine::unwind_safe_probe;
 pub use engine::{DownloadContext, DownloadEngine, EngineRegistry, ProbeOutput, ProbeRequest};
 pub use error::DownloadError;
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub use file_ops::testing as publication_testing;
+#[cfg(any(test, debug_assertions))]
+#[doc(hidden)]
+pub use ftp::install_test_ftps_root;
 pub use ftp::{
     probe_ftp_directory_url, probe_ftp_directory_url_cancellable,
     probe_ftp_directory_url_cancellable_with_policy, FtpEngine,
@@ -79,6 +86,29 @@ pub(crate) const CONTROL_PLANE_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// absent. 90s covers a slow FTP/SFTP handshake + LIST without blocking the UI
 /// for minutes.
 pub(crate) const DIRECTORY_PROBE_BUDGET: Duration = Duration::from_secs(90);
+
+#[cfg(any(test, debug_assertions))]
+static TEST_REMOTE_CONTROL_TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+
+/// Test-only: shorten the FTP command timeout and the FTP/SFTP connect budgets
+/// so silent-server fixtures converge in seconds. The value is process-wide,
+/// so only a dedicated test binary may install it. Compile-gated like
+/// `install_test_intranet_bypass`; release binaries never read it.
+#[cfg(any(test, debug_assertions))]
+#[doc(hidden)]
+pub fn install_test_remote_control_timeout(timeout: Duration) {
+    let _ = TEST_REMOTE_CONTROL_TIMEOUT.set(timeout);
+}
+
+/// ARC-76: the FTP/SFTP control timeouts, or the test override when one is
+/// installed.
+pub(crate) fn remote_control_timeout(default: Duration) -> Duration {
+    #[cfg(any(test, debug_assertions))]
+    if let Some(timeout) = TEST_REMOTE_CONTROL_TIMEOUT.get() {
+        return *timeout;
+    }
+    default
+}
 
 /// ARC-55: Race a probe future against a hard deadline and optional cancel.
 /// Distinguishes "canceled" from "timeout" so callers can return the right

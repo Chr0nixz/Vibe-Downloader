@@ -1214,9 +1214,13 @@ async fn fun24_padded_number_template_downloads_padded_urls() {
                     "application/dash+xml",
                     PADDED_TEMPLATE_MPD.as_bytes().to_vec(),
                 ),
-                "/init.m4s" | "/seg-00001.m4s" | "/seg-00002.m4s" => {
-                    (200, "video/mp4", vec![0_u8; 64])
-                }
+                // One well-formed `free` box: passes the FUN-47 segment
+                // content check without being playable media.
+                "/init.m4s" | "/seg-00001.m4s" | "/seg-00002.m4s" => (
+                    200,
+                    "video/mp4",
+                    [&16_u32.to_be_bytes()[..], b"free", &[0_u8; 8]].concat(),
+                ),
                 _ => (404, "text/plain", b"not found".to_vec()),
             };
             let response = format!(
@@ -1442,7 +1446,7 @@ async fn sec11_cross_origin_segment_requests_strip_credentials() {
             }
             let mpd = format!(
                 r#"
-<MPD type="static" mediaPresentationDuration="PT10S" xmlns="urn:mpeg:dash:schema:mpd:2011">
+<MPD type="static" mediaPresentationDuration="PT1S" xmlns="urn:mpeg:dash:schema:mpd:2011">
   <Period>
     <AdaptationSet mimeType="video/mp4" contentType="video">
       <Representation id="v0" bandwidth="500000">
@@ -1590,7 +1594,7 @@ async fn segment_list_media_ranges_issue_exact_range_requests() {
             if path == "/ranges.mpd" {
                 let mpd = format!(
                     r#"
-<MPD type="static" mediaPresentationDuration="PT10S" xmlns="urn:mpeg:dash:schema:mpd:2011">
+<MPD type="static" mediaPresentationDuration="PT1S" xmlns="urn:mpeg:dash:schema:mpd:2011">
   <Period>
     <AdaptationSet mimeType="video/mp4" contentType="video">
       <Representation id="v0" bandwidth="500000" codecs="avc1.42c01e">
@@ -1723,5 +1727,373 @@ async fn segment_list_media_ranges_issue_exact_range_requests() {
         .expect("read task")
         .expect("task exists");
     assert_eq!(completed.status, TaskStatus::Completed);
+    pool.close().await;
+}
+
+// ---------------------------------------------------------------------------
+// FUN-42 / FUN-47: fragmented (init + m4s) DASH, cut by ffmpeg's own packager.
+// ---------------------------------------------------------------------------
+
+/// Hand-written MPD around ffmpeg-packaged segments. The packager's own MPD
+/// uses `$RepresentationID$`, which this engine does not expand; the segment
+/// bytes are what the test exercises.
+const FRAGMENTED_MPD: &str = r#"
+<MPD type="static" mediaPresentationDuration="PT3S" xmlns="urn:mpeg:dash:schema:mpd:2011">
+  <Period>
+    <AdaptationSet mimeType="video/mp4" contentType="video">
+      <Representation id="v0" bandwidth="500000" codecs="avc1.64000a" width="64" height="64">
+        <SegmentTemplate media="seg-0-$Number$.m4s" initialization="init-0.m4s" startNumber="1" duration="1" timescale="1" />
+      </Representation>
+    </AdaptationSet>
+    <AdaptationSet mimeType="audio/mp4" contentType="audio" lang="en">
+      <Representation id="a0" bandwidth="64000" codecs="mp4a.40.2">
+        <SegmentTemplate media="seg-1-$Number$.m4s" initialization="init-1.m4s" startNumber="1" duration="1" timescale="1" />
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>
+"#;
+
+/// Source frames: 3 s at 25 fps.
+const FRAGMENTED_VIDEO_FRAMES: u64 = 75;
+
+/// Packages 3 s of video + audio as fMP4 DASH: `init-{0,1}.m4s` plus
+/// `seg-{0,1}-{N}.m4s` fragments of one second each.
+fn generate_fragmented_dash_fixture() -> std::collections::HashMap<String, Vec<u8>> {
+    static FIXTURE_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let unique = FIXTURE_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("time")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "vibe-dash-fmp4-{}-{nanos}-{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create fixture dir");
+    let status = std::process::Command::new("ffmpeg")
+        .current_dir(&dir)
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=64x64:rate=25",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000",
+            "-t",
+            "3",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:v",
+            "libx264",
+            "-g",
+            "25",
+            "-keyint_min",
+            "25",
+            "-sc_threshold",
+            "0",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "64k",
+            "-shortest",
+            "-f",
+            "dash",
+            "-seg_duration",
+            "1",
+            "-use_template",
+            "1",
+            "-use_timeline",
+            "0",
+            "-adaptation_sets",
+            "id=0,streams=v id=1,streams=a",
+            "-init_seg_name",
+            "init-$RepresentationID$.m4s",
+            "-media_seg_name",
+            "seg-$RepresentationID$-$Number$.m4s",
+            "packager.mpd",
+        ])
+        .status()
+        .expect("start ffmpeg DASH packaging");
+    assert!(status.success(), "ffmpeg DASH packaging failed");
+    let mut files = std::collections::HashMap::new();
+    for entry in std::fs::read_dir(&dir).expect("read fixture dir") {
+        let path = entry.expect("fixture entry").path();
+        if path.extension().is_some_and(|ext| ext == "m4s") {
+            let name = path
+                .file_name()
+                .expect("name")
+                .to_string_lossy()
+                .to_string();
+            files.insert(name, std::fs::read(&path).expect("read segment"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    for name in [
+        "init-0.m4s",
+        "seg-0-1.m4s",
+        "seg-0-3.m4s",
+        "init-1.m4s",
+        "seg-1-3.m4s",
+    ] {
+        assert!(files.contains_key(name), "packager did not write {name}");
+    }
+    files
+}
+
+fn start_fragmented_dash_server(
+    files: Arc<std::collections::HashMap<String, Vec<u8>>>,
+) -> TestServer {
+    TestServer::start(move |mut stream| {
+        let mut buffer = [0_u8; 4096];
+        let Ok(read) = stream.read(&mut buffer) else {
+            return;
+        };
+        if read == 0 {
+            return;
+        }
+        let request = String::from_utf8_lossy(&buffer[..read]);
+        let path = request
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap_or("/");
+        let name = path.trim_start_matches('/');
+        let (status, content_type, body): (&str, &str, &[u8]) = if name == "fragmented.mpd" {
+            ("200 OK", "application/dash+xml", FRAGMENTED_MPD.as_bytes())
+        } else if let Some(bytes) = files.get(name) {
+            ("200 OK", "video/mp4", bytes.as_slice())
+        } else {
+            ("404 Not Found", "text/plain", b"not found".as_slice())
+        };
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.write_all(body);
+    })
+}
+
+/// Video frame count and audio length of a media file, read by ffmpeg itself
+/// so the test does not depend on ffprobe being installed.
+fn remuxed_media_summary(path: &std::path::Path) -> (u64, f64) {
+    let progress = |map: &str| -> String {
+        let output = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(path)
+            .args([
+                "-map",
+                map,
+                "-c",
+                "copy",
+                "-f",
+                "null",
+                "-",
+                "-progress",
+                "pipe:1",
+            ])
+            .output()
+            .expect("run ffmpeg progress probe");
+        String::from_utf8_lossy(&output.stdout).to_string()
+    };
+    let last_value = |text: &str, key: &str| -> Option<String> {
+        text.lines()
+            .rev()
+            .find_map(|line| line.strip_prefix(key))
+            .map(str::to_string)
+    };
+    let video = progress("0:v:0");
+    let frames = last_value(&video, "frame=")
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(0);
+    let audio = progress("0:a:0");
+    let audio_seconds = last_value(&audio, "out_time_us=")
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .map(|micros| micros / 1_000_000.0)
+        .unwrap_or(0.0);
+    (frames, audio_seconds)
+}
+
+async fn run_fragmented_dash_task(
+    label: &str,
+    files: std::collections::HashMap<String, Vec<u8>>,
+) -> (
+    common::TestDbGuard,
+    sqlx::SqlitePool,
+    common::TestPaths,
+    Result<(), String>,
+) {
+    let server = start_fragmented_dash_server(Arc::new(files));
+    let (db_guard, pool) = common::test_pool(label).await;
+    let mut paths = common::TestPaths::new(label);
+    let root = paths.final_path.parent().expect("root").to_path_buf();
+    paths.temp = root.join("temp.mp4");
+    paths.final_path = root.join("fragmented.mp4");
+    let task = common::download_task(
+        label,
+        format!("{}/fragmented.mpd", server.base_url),
+        "dash",
+        "fragmented.mp4",
+        0,
+        &paths,
+        true,
+    );
+    db::insert_task_record(&pool, &task).await.expect("insert");
+    db::ensure_task_segments(&pool, &task)
+        .await
+        .expect("segments");
+    let result = new_engine()
+        .download(common::headless_download_context(
+            pool.clone(),
+            task,
+            tokio_util::sync::CancellationToken::new(),
+        ))
+        .await
+        .map_err(|error| error.to_string());
+    (db_guard, pool, paths, result)
+}
+
+fn staged_files(paths: &common::TestPaths, task_id: &str) -> Vec<String> {
+    let save_dir = paths.final_path.parent().expect("save dir");
+    let staging = tauri_app_lib::download::artifacts::task_staging_dir(save_dir, task_id);
+    let mut names: Vec<String> = std::fs::read_dir(&staging)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name().to_string_lossy().to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fun42_fragmented_init_and_m4s_dash_keeps_every_frame() {
+    // FUN-42: the concat demuxer opened each `styp/moof/mdat` fragment on its
+    // own, failed, exited 0 and the engine published a 261-byte, zero-frame
+    // MP4. Each track must reach ffmpeg as one init+fragments stream.
+    if !ffmpeg_available() {
+        eprintln!("skipping FUN-42 fragmented DASH test: ffmpeg not in PATH");
+        return;
+    }
+    let files = generate_fragmented_dash_fixture();
+    let (_db, pool, paths, result) = run_fragmented_dash_task("dash-fun42-fragmented", files).await;
+    result.expect("fragmented DASH download completes");
+
+    let completed = db::get_task_record(&pool, "dash-fun42-fragmented")
+        .await
+        .expect("read task")
+        .expect("task exists");
+    assert_eq!(completed.status, TaskStatus::Completed);
+    let (frames, audio_seconds) = remuxed_media_summary(&paths.final_path);
+    assert_eq!(
+        frames, FRAGMENTED_VIDEO_FRAMES,
+        "every source frame must survive the remux"
+    );
+    assert!(
+        audio_seconds > 2.5,
+        "the audio track must survive the remux, got {audio_seconds}s"
+    );
+    assert!(
+        staged_files(&paths, "dash-fun42-fragmented").is_empty(),
+        "staging is removed only after a verified publish"
+    );
+    pool.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fun47_html_segment_fails_the_task_and_keeps_staging() {
+    // FUN-47: a 200 response carrying an error page was accepted as a
+    // segment; the remux then silently dropped it.
+    if !ffmpeg_available() {
+        eprintln!("skipping FUN-47 DASH HTML segment test: ffmpeg not in PATH");
+        return;
+    }
+    let mut files = generate_fragmented_dash_fixture();
+    files.insert(
+        "seg-0-2.m4s".to_string(),
+        b"<!DOCTYPE html><html><body>403 Forbidden</body></html>".to_vec(),
+    );
+    let (_db, pool, paths, result) = run_fragmented_dash_task("dash-fun47-html", files).await;
+    let error = result.expect_err("an HTML segment must fail the task");
+    let payload: AppErrorPayload =
+        serde_json::from_str(&error).expect("structured dash_segment_invalid");
+    assert_eq!(payload.code, "dash_segment_invalid");
+
+    assert!(!paths.final_path.exists(), "nothing may be published");
+    let segments = db::list_dash_segments(&pool, "dash-fun47-html")
+        .await
+        .expect("list segments");
+    let bad = segments
+        .iter()
+        .find(|segment| segment.track_kind == "video" && segment.segment_index == 1)
+        .expect("second video segment row");
+    assert_eq!(bad.status, SegmentStatus::Failed);
+    let completed: Vec<_> = segments
+        .iter()
+        .filter(|segment| segment.status == SegmentStatus::Completed)
+        .collect();
+    assert!(!completed.is_empty(), "other segments finished downloading");
+    for segment in completed {
+        assert!(
+            std::path::Path::new(&segment.local_path).exists(),
+            "completed segment {} {} must stay staged",
+            segment.track_kind,
+            segment.segment_index
+        );
+    }
+    pool.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fun42_corrupt_fragment_fails_the_output_check_and_keeps_staging() {
+    // A fragment with intact box framing but a corrupt `moof` passes the
+    // download-time check; ffmpeg then skips it and still exits 0. The video
+    // track comes out a third short while audio is whole, so only a
+    // per-track comparison with the declared duration catches it.
+    if !ffmpeg_available() {
+        eprintln!("skipping FUN-42 corrupt fragment test: ffmpeg not in PATH");
+        return;
+    }
+    let mut files = generate_fragmented_dash_fixture();
+    let segment = files.get_mut("seg-0-1.m4s").expect("first video fragment");
+    let mut offset = 0_usize;
+    while offset + 8 <= segment.len() {
+        let size =
+            u32::from_be_bytes(segment[offset..offset + 4].try_into().expect("size")) as usize;
+        if &segment[offset + 4..offset + 8] == b"moof" {
+            segment[offset + 8..offset + size].fill(0xFF);
+        }
+        offset += size.max(8);
+    }
+    let (_db, pool, paths, result) = run_fragmented_dash_task("dash-fun42-corrupt", files).await;
+    let error = result.expect_err("a truncated remux must not be published");
+    let payload: AppErrorPayload =
+        serde_json::from_str(&error).expect("structured dash_output_incomplete");
+    assert_eq!(payload.code, "dash_output_incomplete");
+    assert!(
+        payload.message.contains("vide track"),
+        "the short track is named: {}",
+        payload.message
+    );
+    assert!(!paths.final_path.exists(), "nothing may be published");
+    assert!(!paths.temp.exists(), "the rejected output is removed");
+    let staged = staged_files(&paths, "dash-fun42-corrupt");
+    assert!(
+        staged.iter().any(|name| name == "seg_video_0.m4s"),
+        "segments stay staged for diagnosis, got {staged:?}"
+    );
+    assert!(
+        !staged.iter().any(|name| name.contains(".joined.")),
+        "joined copies are rebuilt on demand, got {staged:?}"
+    );
     pool.close().await;
 }

@@ -21,6 +21,7 @@ import {
   normalizeTaskStatsSnapshot,
   taskCursorInput,
   useTaskDataStore,
+  useTaskUIStore,
 } from "@/stores/task-store";
 import { useToastStore } from "@/stores/toast-store";
 import type { Task } from "@/types/task";
@@ -142,6 +143,29 @@ interface UseTaskEventsOptions {
 }
 
 /** Subscribe once to backend progress/queue events for the app lifetime. */
+/**
+ * Applies a full refresh of the first page. The local rows are read only now that
+ * the response is here: a snapshot from before the request would still say
+ * "downloading" for a task paused while it was in flight, and the merge would put
+ * that status back. While the pointer holds the list its rows update where they
+ * are, and the server's order waits for the hold to be released.
+ */
+export function applyFullQueueRefresh(page: Awaited<ReturnType<typeof listTasksCursor>>): {
+  previous: Task[];
+  merged: Task[];
+} {
+  const store = useTaskDataStore.getState();
+  const previous = store.tasks;
+  const merged = mergeTasksFromServer(previous, page.items);
+  if (useTaskUIStore.getState().listPointerHold) {
+    store.upsertTasksBatch(merged);
+    store.requestViewReload();
+  } else {
+    store.setTaskCursorPage(merged, page.minimumTotal, page.nextCursor, page.filterOptions);
+  }
+  return { previous, merged };
+}
+
 export function useTaskEvents(options: UseTaskEventsOptions = {}) {
   const notify = options.notify ?? true;
   const notifiedStatuses = useRef(new Set<string>());
@@ -371,14 +395,9 @@ export function useTaskEvents(options: UseTaskEventsOptions = {}) {
 
                 // ARC-07: full refresh shares the list query epoch.
                 const epoch = bumpListQueryEpoch();
-                const previous = useTaskDataStore.getState().tasks;
                 const page = await listTasksCursor(taskCursorInput(null));
                 if (cancelled || !isCurrentListQueryEpoch(epoch)) return;
-                const fresh = page.items;
-                const merged = mergeTasksFromServer(previous, fresh);
-                useTaskDataStore
-                  .getState()
-                  .setTaskCursorPage(merged, page.minimumTotal, page.nextCursor, page.filterOptions);
+                const { previous, merged } = applyFullQueueRefresh(page);
                 notifyTaskStatusChanges(previous, merged);
                 scheduleRecalculateStats(150);
                 scheduleStatsRefresh(150);

@@ -25,7 +25,7 @@
     "test:coverage": "vitest run --coverage",
     "test": "pnpm test:frontend && pnpm test:rust",
     "test:rust": "cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-host",
-    "verify:frontend": "pnpm typecheck && pnpm lint && pnpm test:frontend && pnpm test:release-tools && pnpm check:i18n && pnpm verify:protocol-matrix && node scripts/sync-version.mjs --check && pnpm check:docs && pnpm build && pnpm check:bundle && pnpm verify:extensions",
+    "verify:frontend": "pnpm typecheck && pnpm lint && pnpm test:frontend && pnpm test:release-tools && pnpm check:i18n --stable-only && pnpm verify:protocol-matrix && node scripts/sync-version.mjs --check && pnpm check:docs && pnpm build && pnpm check:bundle && pnpm verify:extensions",
     "verify:rust": "cargo fmt --all --manifest-path src-tauri/Cargo.toml -- --check && cargo clippy --locked --manifest-path src-tauri/Cargo.toml --features native-host --all-targets -- -D warnings && pnpm test:rust",
     "verify": "pnpm verify:frontend && pnpm verify:rust",
     "perf:baseline": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/perf/run-baseline.ps1",

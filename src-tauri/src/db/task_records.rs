@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use sqlx::{Executor, QueryBuilder, Row, Sqlite, SqlitePool};
 
@@ -28,10 +28,29 @@ pub struct TaskListQuery {
 #[derive(Debug, Clone)]
 pub struct TaskListPage {
     pub items: Vec<TaskRecord>,
+    /// `completed_at` for each row, read by the same query as `items`. The
+    /// status sort orders by it, so a cursor built from a later read could name
+    /// a position the page never held if the row completed in between.
+    pub completed_at_by_id: HashMap<String, Option<String>>,
     pub total: i64,
     pub page: i64,
     pub page_size: i64,
     pub has_more: bool,
+}
+
+impl TaskListPage {
+    /// The completion time `task_id` had when this page was read.
+    pub fn completed_at(&self, task_id: &str) -> Option<&str> {
+        self.completed_at_by_id
+            .get(task_id)
+            .and_then(|value| value.as_deref())
+    }
+}
+
+fn completed_at_by_id(rows: &[sqlx::sqlite::SqliteRow]) -> HashMap<String, Option<String>> {
+    rows.iter()
+        .map(|row| (row.get("id"), row.get("completed_at")))
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -329,18 +348,13 @@ pub async fn list_task_records_page(
                task_speed_limit_bps, priority, queue_position, category_key, obey_schedule,
                health_summary, error_message, error_code, recovery_actions, retry_after_at,
                expected_hash_sha256, actual_hash_sha256,
-               hash_status, hash_error, hash_verified_at, created_at, updated_at, files_version
+               hash_status, hash_error, hash_verified_at, created_at, updated_at, files_version,
+               completed_at
         FROM tasks
         "#,
     );
     append_task_filters(&mut query, input);
-    query.push(" ORDER BY ");
-    query.push(task_sort_sql(&input.sort_key));
-    query.push(if input.sort_direction == "asc" {
-        " ASC"
-    } else {
-        " DESC"
-    });
+    push_task_order(&mut query, input);
     query.push(", file_name ASC LIMIT ");
     query.push_bind(page_size);
     query.push(" OFFSET ");
@@ -357,6 +371,7 @@ pub async fn list_task_records_page(
             .iter()
             .map(row_to_task)
             .collect::<Result<Vec<_>, _>>()?,
+        completed_at_by_id: completed_at_by_id(&rows),
         total,
         page,
         page_size,
@@ -377,19 +392,14 @@ pub async fn list_task_records_cursor(
                task_speed_limit_bps, priority, queue_position, category_key, obey_schedule,
                health_summary, error_message, error_code, recovery_actions, retry_after_at,
                expected_hash_sha256, actual_hash_sha256,
-               hash_status, hash_error, hash_verified_at, created_at, updated_at, files_version
+               hash_status, hash_error, hash_verified_at, created_at, updated_at, files_version,
+               completed_at
         FROM tasks
         "#,
     );
     let mut has_where = append_task_filters(&mut query, input);
     append_cursor_filter(&mut query, &mut has_where, input);
-    query.push(" ORDER BY ");
-    query.push(task_sort_sql(&input.sort_key));
-    query.push(if input.sort_direction == "asc" {
-        " ASC"
-    } else {
-        " DESC"
-    });
+    push_task_order(&mut query, input);
     query.push(", id ASC LIMIT ");
     query.push_bind(page_size + 1);
 
@@ -410,6 +420,7 @@ pub async fn list_task_records_cursor(
 
     Ok(TaskListPage {
         items,
+        completed_at_by_id: completed_at_by_id(&rows),
         total,
         page: 0,
         page_size,
@@ -493,6 +504,10 @@ fn append_cursor_filter(
     let (Some(value), Some(id)) = (&input.cursor_value, &input.cursor_id) else {
         return;
     };
+    if input.sort_key == "status" {
+        append_status_group_cursor_filter(query, has_where, input, value, id);
+        return;
+    }
     let expr = task_sort_sql(&input.sort_key);
     push_filter_prefix(query, has_where);
     query.push("(").push(expr);
@@ -515,6 +530,59 @@ fn append_cursor_filter(
     query.push(" AND id > ").push_bind(id.clone()).push("))");
 }
 
+/// Continue after `(group, time, id)`. The direction only flips the groups: a
+/// group always reads newest first. The leading range bound lets SQLite seek
+/// into `idx_tasks_status_group` instead of walking every earlier row.
+fn append_status_group_cursor_filter(
+    query: &mut QueryBuilder<Sqlite>,
+    has_where: &mut bool,
+    input: &TaskListQuery,
+    value: &str,
+    id: &str,
+) {
+    let (group, time) = value.split_once('|').unwrap_or((value, ""));
+    let group = group.parse::<i64>().unwrap_or(0);
+    let (later_group, same_or_later_group) = if input.sort_direction == "asc" {
+        (" > ", " >= ")
+    } else {
+        (" < ", " <= ")
+    };
+    push_filter_prefix(query, has_where);
+    query
+        .push("(")
+        .push(STATUS_GROUP_SQL)
+        .push(same_or_later_group)
+        .push_bind(group)
+        .push(" AND (")
+        .push(STATUS_GROUP_SQL)
+        .push(later_group)
+        .push_bind(group)
+        .push(" OR ")
+        .push(STATUS_GROUP_TIME_SQL)
+        .push(" < ")
+        .push_bind(time.to_string())
+        .push(" OR (")
+        .push(STATUS_GROUP_TIME_SQL)
+        .push(" = ")
+        .push_bind(time.to_string())
+        .push(" AND id > ")
+        .push_bind(id.to_string())
+        .push(")))");
+}
+
+fn push_task_order(query: &mut QueryBuilder<Sqlite>, input: &TaskListQuery) {
+    query.push(" ORDER BY ");
+    query.push(task_sort_sql(&input.sort_key));
+    query.push(if input.sort_direction == "asc" {
+        " ASC"
+    } else {
+        " DESC"
+    });
+    if input.sort_key == "status" {
+        query.push(", ").push(STATUS_GROUP_TIME_SQL).push(" DESC");
+    }
+}
+
 fn push_filter_prefix(query: &mut QueryBuilder<Sqlite>, has_where: &mut bool) {
     if *has_where {
         query.push(" AND ");
@@ -529,6 +597,41 @@ fn push_static_filter(query: &mut QueryBuilder<Sqlite>, has_where: &mut bool, fi
     query.push(filter);
 }
 
+/// The default list order: what needs the user, what is moving, what is waiting
+/// its turn, what is on hold, what is done. It reads only fields that change
+/// when a task changes state, so progress writes never move a row. Mirrored by
+/// `statusGroup` in src/stores/task-query.ts. Migration 016 indexes this exact
+/// text; SQLite only uses the index while the two stay identical.
+pub const STATUS_GROUP_SQL: &str = "CASE status WHEN 'needs_attention' THEN 0 WHEN 'failed' THEN 0 WHEN 'downloading' THEN 1 WHEN 'retrying' THEN 1 WHEN 'waiting_network' THEN 1 WHEN 'queued' THEN 2 WHEN 'paused' THEN 3 WHEN 'completed' THEN 4 ELSE 5 END";
+
+/// Newest first inside a group, so what was just added or just finished sits at
+/// the top of its group instead of past the loaded page. `updated_at` would be
+/// bumped by every progress write.
+pub const STATUS_GROUP_TIME_SQL: &str = "COALESCE(completed_at, created_at)";
+
+fn status_group(status: TaskStatus) -> i64 {
+    match status {
+        TaskStatus::NeedsAttention | TaskStatus::Failed => 0,
+        TaskStatus::Downloading | TaskStatus::Retrying | TaskStatus::WaitingNetwork => 1,
+        TaskStatus::Queued => 2,
+        TaskStatus::Paused => 3,
+        TaskStatus::Completed => 4,
+    }
+}
+
+/// Cursor value for the `status` sort, read back by `append_cursor_filter`.
+pub fn status_group_cursor_value(
+    status: TaskStatus,
+    created_at: &str,
+    completed_at: Option<&str>,
+) -> String {
+    format!(
+        "{}|{}",
+        status_group(status),
+        completed_at.unwrap_or(created_at)
+    )
+}
+
 fn task_sort_sql(sort_key: &str) -> &'static str {
     match sort_key {
         "created_at" => "created_at",
@@ -538,9 +641,7 @@ fn task_sort_sql(sort_key: &str) -> &'static str {
         "priority" => "CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 WHEN 'low' THEN 2 ELSE 1 END",
         "queue_position" => "queue_position",
         "queue_order" => "CASE priority WHEN 'high' THEN queue_position WHEN 'normal' THEN 1000000000000 + queue_position ELSE 2000000000000 + queue_position END",
-        "status" => {
-            "CASE status WHEN 'downloading' THEN 0 WHEN 'retrying' THEN 1 WHEN 'queued' THEN 2 WHEN 'paused' THEN 3 WHEN 'waiting_network' THEN 4 WHEN 'needs_attention' THEN 5 WHEN 'failed' THEN 6 WHEN 'completed' THEN 7 ELSE 8 END"
-        }
+        "status" => STATUS_GROUP_SQL,
         _ => "updated_at",
     }
 }
@@ -548,13 +649,7 @@ fn task_sort_sql(sort_key: &str) -> &'static str {
 fn is_numeric_sort(sort_key: &str) -> bool {
     matches!(
         sort_key,
-        "file_size"
-            | "progress"
-            | "speed"
-            | "status"
-            | "priority"
-            | "queue_position"
-            | "queue_order"
+        "file_size" | "progress" | "speed" | "priority" | "queue_position" | "queue_order"
     )
 }
 
@@ -734,6 +829,21 @@ where
     .map_err(|e| e.to_string())?;
 
     row.as_ref().map(row_to_task).transpose()
+}
+
+/// Whether any task is still queued, including tasks waiting for an
+/// automatic retry deadline.
+///
+/// ARC-69: the completion-action liveness gate must not reuse the dispatch
+/// query, which hides rows whose `retry_after_at` is still in the future; a
+/// batch whose last task is waiting to retry has not finished.
+pub async fn has_queued_task(pool: &SqlitePool) -> Result<bool, String> {
+    let queued =
+        sqlx::query_scalar::<_, i64>("SELECT EXISTS(SELECT 1 FROM tasks WHERE status = 'queued')")
+            .fetch_one(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+    Ok(queued != 0)
 }
 
 pub async fn list_queued_task_records(

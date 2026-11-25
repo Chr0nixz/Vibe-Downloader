@@ -38,6 +38,8 @@ struct NativeHostResponse {
     app_started: bool,
     ws_url: Option<String>,
     token: Option<String>,
+    /// SEC-24: the key the bridge proves before the extension trusts it.
+    server_key: Option<String>,
     error_message: Option<String>,
 }
 
@@ -90,6 +92,7 @@ fn main() {
                 app_started: false,
                 ws_url: None,
                 token: None,
+                server_key: None,
                 error_message: Some(error),
             }
         }
@@ -195,22 +198,47 @@ fn handle_message(value: serde_json::Value) -> Result<NativeHostResponse, String
         app_started,
         ws_url: None,
         token: None,
+        server_key: None,
         error_message: None,
     })
 }
 
+/// UX-52: bootstrap only reports a bridge the running app published. It used
+/// to launch (and so focus) the app first, which meant every extension
+/// start, and every reconnect after the user quit the app, brought it back.
+/// The app is now launched only to deliver a handoff (`start_app`).
 fn handle_bootstrap() -> Result<NativeHostResponse, String> {
-    let app_started = start_app_without_handoff();
-    let bootstrap = read_bootstrap_with_retry()?;
-    Ok(NativeHostResponse {
-        status: "ready".to_string(),
-        request_id: None,
-        handoff_file: None,
-        app_started,
-        ws_url: Some(bootstrap.ws_url),
-        token: Some(bootstrap.token),
-        error_message: None,
-    })
+    Ok(bootstrap_response(browser_realtime::read_live_bootstrap()))
+}
+
+fn bootstrap_response(
+    bootstrap: Result<browser_realtime::BrowserBridgeBootstrap, String>,
+) -> NativeHostResponse {
+    match bootstrap {
+        Ok(bootstrap) => NativeHostResponse {
+            status: "ready".to_string(),
+            request_id: None,
+            handoff_file: None,
+            app_started: false,
+            ws_url: Some(bootstrap.ws_url),
+            token: Some(bootstrap.token),
+            server_key: Some(bootstrap.server_key),
+            error_message: None,
+        },
+        Err(reason) => {
+            tracing::info!(reason = %reason, "browser bridge unavailable");
+            NativeHostResponse {
+                status: "unavailable".to_string(),
+                request_id: None,
+                handoff_file: None,
+                app_started: false,
+                ws_url: None,
+                token: None,
+                server_key: None,
+                error_message: Some("Vibe Downloader is not running.".to_string()),
+            }
+        }
+    }
 }
 
 fn validate_handoff(input: &BrowserHandoffInput) -> Result<(), String> {
@@ -250,11 +278,12 @@ fn validate_handoff(input: &BrowserHandoffInput) -> Result<(), String> {
     Ok(())
 }
 
+/// SEC-24: handoff files live in the per-user private directory and are
+/// created owner-only. SEC-26: forwarded headers (Cookie in capture builds)
+/// are never written to disk; a handoff that arrives this way, because the
+/// realtime bridge is not connected, is created without them.
 fn write_handoff_file(input: &BrowserHandoffInput) -> Result<PathBuf, String> {
-    let dir = env::var_os("VIBE_DOWNLOADER_HANDOFF_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| env::temp_dir().join("vibe-downloader-handoff"));
-    fs::create_dir_all(&dir).map_err(|e| format!("Could not create handoff directory: {e}"))?;
+    let dir = browser_realtime::ensure_handoff_dir()?;
 
     let file_name = safe_file_stem(&input.request_id);
     let path = dir.join(format!("{file_name}.json"));
@@ -262,11 +291,19 @@ fn write_handoff_file(input: &BrowserHandoffInput) -> Result<PathBuf, String> {
         return Err("Handoff request id already exists.".to_string());
     }
     let temp_path = dir.join(format!("{file_name}.{}.tmp", std::process::id()));
-    let raw = serde_json::to_vec_pretty(input).map_err(|e| e.to_string())?;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp_path)
+    let mut stored = input.clone();
+    if stored
+        .forwarded_headers
+        .take()
+        .is_some_and(|headers| !headers.is_empty())
+    {
+        tracing::info!(
+            request_id = %input.request_id.trim(),
+            "forwarded headers dropped from the handoff file"
+        );
+    }
+    let raw = serde_json::to_vec_pretty(&stored).map_err(|e| e.to_string())?;
+    let mut file = browser_realtime::create_private_file(&temp_path)
         .map_err(|e| format!("Could not create handoff temp file: {e}"))?;
     file.write_all(&raw)
         .and_then(|_| file.flush())
@@ -295,24 +332,6 @@ fn start_app(handoff_file: &Path) -> bool {
         );
     }
     started
-}
-
-fn start_app_without_handoff() -> bool {
-    let Some(app_path) = app_executable_path() else {
-        tracing::warn!("could not resolve app executable path");
-        return false;
-    };
-    Command::new(app_path).spawn().is_ok()
-}
-
-fn read_bootstrap_with_retry() -> Result<browser_realtime::BrowserBridgeBootstrap, String> {
-    for _ in 0..40 {
-        if let Ok(bootstrap) = browser_realtime::read_bootstrap_file() {
-            return Ok(bootstrap);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    browser_realtime::read_bootstrap_file()
 }
 
 fn app_executable_path() -> Option<PathBuf> {
