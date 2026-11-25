@@ -96,7 +96,11 @@ export function StatusBar({
       <footer
         className={cn(
           // Frame, not a separate strip: the canvas edge above draws the line.
-          "order-2 flex h-8 shrink-0 flex-nowrap items-center justify-between gap-2 bg-surface-frame px-2 text-[11px] sm:px-3 md:order-none md:px-4 md:text-xs",
+          "order-2 flex h-8 shrink-0 flex-nowrap items-center justify-between gap-2 bg-surface-frame px-2 text-2xs sm:px-3 md:order-none md:px-4 md:text-xs",
+          // Below `md` the bar is a touch strip under the bottom navigation:
+          // every control takes the 44px narrow-layout target (DESIGN.md).
+          // One rule here instead of a size on each chip, trigger and button.
+          "max-md:h-11 max-md:[&_button]:h-11 max-md:[&_button]:min-w-11",
           className,
         )}
         role="contentinfo"
@@ -318,7 +322,10 @@ export function StatusBar({
                   type="button"
                   variant="ghost"
                   size="icon"
-                  className="h-8 w-8 shrink-0 text-text-muted hover:text-text-primary"
+                  // A touch layout has no keyboard to teach, and the 44px
+                  // targets leave no room for it; the bar's context menu and
+                  // the palette still open the panel.
+                  className="h-8 w-8 shrink-0 text-text-muted hover:text-text-primary max-md:hidden"
                   aria-label={t("statusBar.shortcuts")}
                   onClick={onOpenShortcuts}
                 >
@@ -327,7 +334,7 @@ export function StatusBar({
               </TooltipTrigger>
               <TooltipContent>
                 {t("statusBar.shortcuts")}&ensp;
-                <kbd className="rounded border border-border-subtle bg-surface-root px-1 py-0.5 font-mono text-[10px]">
+                <kbd className="rounded border border-border-subtle bg-surface-root px-1 py-0.5 font-mono text-2xs">
                   {formatShortcut("mod+/", platform)}
                 </kbd>
               </TooltipContent>

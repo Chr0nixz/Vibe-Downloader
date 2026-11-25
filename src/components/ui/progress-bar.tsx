@@ -10,6 +10,10 @@ interface ProgressBarProps {
   smooth?: boolean;
   /** Bytes are arriving right now: a sheen travels along the fill. */
   live?: boolean;
+  /** The total is unknown: `value` is ignored, no percentage is announced, and
+   * a segment travels the track (a slow fade under reduced motion) instead of
+   * a fill whose length would claim a share of the work. */
+  indeterminate?: boolean;
   tone?: "primary" | "success" | "warning" | "danger" | "neutral";
   /** Increase height for prominence; "default" keeps the slim row variant and
    * "compact" is a 2px hairline for the dense row preset. */
@@ -56,6 +60,7 @@ export function ProgressBar({
   active = true,
   smooth = false,
   live = false,
+  indeterminate = false,
   tone = "primary",
   size = "default",
   className,
@@ -63,7 +68,8 @@ export function ProgressBar({
 }: ProgressBarProps) {
   const clamped = Math.min(1, Math.max(0, value));
   const percent = Math.round(clamped * 100);
-  const useGradient = active && tone === "primary" && size === "lg";
+  const useGradient = !indeterminate && active && tone === "primary" && size === "lg";
+  const inactive = !active || tone === "neutral";
 
   return (
     <div
@@ -71,8 +77,10 @@ export function ProgressBar({
       aria-label={label}
       aria-valuemin={0}
       aria-valuemax={100}
-      aria-valuenow={percent}
-      aria-valuetext={`${percent}%`}
+      // An indeterminate progressbar must not report a value at all; "0%"
+      // under a moving bar was what screen readers heard before.
+      aria-valuenow={indeterminate ? undefined : percent}
+      aria-valuetext={indeterminate ? undefined : `${percent}%`}
       className={cn(
         // Track now uses a dedicated --surface-track token so the bar is visible
         // against the page background instead of disappearing into it.
@@ -84,19 +92,24 @@ export function ProgressBar({
     >
       <div
         aria-hidden
+        // Hook for the forced-colors rules in globals.css, which repaint the
+        // fill in system colors once Contrast themes flatten the tone classes.
+        data-progress-fill={inactive ? "inactive" : "active"}
         className={cn(
           "absolute inset-y-0 left-0 w-full origin-left rounded-full",
-          !smooth
-            ? "transition-none"
-            : active
-              ? "transition-transform duration-[var(--motion-progress)] ease-linear motion-reduce:transition-none"
-              : "transition-transform duration-ui ease-out motion-reduce:transition-none",
-          live && active && "progress-sheen",
+          indeterminate
+            ? "progress-indeterminate"
+            : !smooth
+              ? "transition-none"
+              : active
+                ? "transition-transform duration-[var(--motion-progress)] ease-linear motion-reduce:transition-none"
+                : "transition-transform duration-ui ease-out motion-reduce:transition-none",
+          live && active && !indeterminate && "progress-sheen",
           useGradient ? lgGradientFill : active ? toneFill[tone] : toneFill.neutral,
           active && tone !== "neutral" && size === "lg" && !useGradient && toneGlow[tone],
           useGradient && "shadow-[0_0_8px_color-mix(in_oklch,var(--accent-primary)_40%,transparent)]",
         )}
-        style={{ transform: `scaleX(${clamped})` }}
+        style={indeterminate ? undefined : { transform: `scaleX(${clamped})` }}
       />
     </div>
   );

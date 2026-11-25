@@ -81,7 +81,7 @@ export function TaskRequestProfilePanel({ task }: { task: Task }) {
         }}
       />
       {view?.sensitiveHeaderNames.length ? (
-        <div className="text-[11px] leading-4 text-text-muted">
+        <div className="text-2xs leading-4 text-text-muted">
           <p>{t("requestProfile.sensitiveSaved", { names: view.sensitiveHeaderNames.join(", ") })}</p>
           {view.sensitiveExpired ? (
             <p className="text-status-warning">{t("requestProfile.expired")}</p>
@@ -105,10 +105,10 @@ export function TaskRequestProfilePanel({ task }: { task: Task }) {
         />
         <span>
           {t("requestProfile.replaceSensitive")}
-          <span className="block text-[11px] leading-4 text-text-muted">{t("requestProfile.replaceHint")}</span>
+          <span className="block text-2xs leading-4 text-text-muted">{t("requestProfile.replaceHint")}</span>
         </span>
       </label>
-      {!editable ? <p className="text-[11px] text-text-muted">{t("errors.requestProfileActive")}</p> : null}
+      {!editable ? <p className="text-2xs text-text-muted">{t("errors.requestProfileActive")}</p> : null}
       {error ? (
         <p role="alert" className="text-xs text-status-danger">
           {error}
@@ -119,7 +119,7 @@ export function TaskRequestProfilePanel({ task }: { task: Task }) {
           {t("requestProfile.save")}
         </Button>
         {saved ? (
-          <span role="status" className="text-[11px] text-text-muted">
+          <span role="status" className="text-2xs text-text-muted">
             {t("requestProfile.saved")}
           </span>
         ) : null}

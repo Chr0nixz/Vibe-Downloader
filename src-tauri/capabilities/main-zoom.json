@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main-zoom",
+  "description": "Page zoom for the main window: zoomHotkeysEnabled injects a Ctrl/Cmd +/-/0 polyfill on macOS and Linux that calls set_webview_zoom. The tray menu and floating ball have fixed geometry and get no zoom.",
+  "windows": ["main"],
+  "permissions": ["core:webview:allow-set-webview-zoom"]
+}

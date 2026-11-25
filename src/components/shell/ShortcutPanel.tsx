@@ -161,7 +161,7 @@ function ShortcutKeys({ keys }: { keys: string }) {
     <span className="flex shrink-0 items-center gap-1">
       {parts.map((part, index) => (
         <span key={index} className="flex items-center gap-1">
-          {index > 0 ? <span className="text-[10px] text-text-muted">+</span> : null}
+          {index > 0 ? <span className="text-2xs text-text-muted">+</span> : null}
           <kbd className="inline-flex min-w-[1.5rem] items-center justify-center rounded border border-border-subtle bg-surface-root px-1.5 py-0.5 font-mono text-xs text-text-muted">
             {part}
           </kbd>

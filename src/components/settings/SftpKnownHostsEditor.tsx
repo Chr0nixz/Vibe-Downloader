@@ -89,7 +89,7 @@ export function SftpKnownHostsEditor({ disabled }: SftpKnownHostsEditorProps) {
                 <p className="truncate text-xs text-text-muted">
                   {host.algorithm} · {host.fingerprintSha256}
                 </p>
-                <p className="text-[11px] text-text-muted">
+                <p className="text-2xs text-text-muted">
                   {t("settings.sftpKnownHostsSeen", {
                     first: host.firstSeenAt,
                     last: host.lastSeenAt,

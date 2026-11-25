@@ -29,6 +29,12 @@
 @theme {
   --breakpoint-sm: 30rem;
   --breakpoint-md: 35rem;
+  /* Floor of the type scale (11px): kbd hints, count badges, rail labels,
+     secondary metadata. Han characters lose strokes below it at Windows 100%
+     scaling. Deliberately no paired line-height, so it swaps in for the old
+     arbitrary 9–11px sizes without moving any line box. The 64px floating
+     ball is the one surface below it (see FloatingStatusWindow). */
+  --text-2xs: 0.6875rem;
 }
 
 @theme inline {
@@ -234,6 +240,40 @@
   animation-delay: var(--sheen-delay, 0s);
 }
 
+/* Unknown total (an update download without Content-Length): a segment
+   travels the track rather than a fill whose length would claim a share of
+   the work. Reduced motion swaps the travel for a slow fade, which still says
+   "working" without moving anything. */
+@keyframes progress-indeterminate {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(250%);
+  }
+}
+
+@keyframes progress-indeterminate-fade {
+  from {
+    opacity: 0.35;
+  }
+  to {
+    opacity: 0.85;
+  }
+}
+
+.progress-indeterminate {
+  width: 40%;
+  animation: progress-indeterminate 1.4s cubic-bezier(0.65, 0.05, 0.36, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .progress-indeterminate {
+    width: 100%;
+    animation: progress-indeterminate-fade 1.6s ease-in-out infinite alternate;
+  }
+}
+
 /* The app sits beside an editor for hours, so a list of live fills must not
    shimmer in peripheral vision. In the task list the sheen runs only on the
    row being looked at (hovered, focused or selected); the details panel shows
@@ -290,6 +330,10 @@
 :root[data-window-inactive] .progress-sheen::after,
 :root[data-window-inactive] .live-dot::after {
   display: none;
+}
+
+:root[data-window-inactive] .progress-indeterminate {
+  animation-play-state: paused;
 }
 
 /* Arrival of a view or an empty state: settles from a few pixels below,
@@ -627,5 +671,118 @@
   .ui-switch,
   .ui-switch > span {
     transition: none;
+  }
+}
+
+/* ── Windows Contrast themes (forced colors) ──
+   Forced colors drops every box-shadow and repaints author backgrounds as
+   Canvas. The ring-only focus indicator, the masked checkbox tick, the switch
+   thumb, selection plates and progress fills all carried state that way, so
+   each is restated here in system colors. These rules are deliberately
+   unlayered: unlayered CSS wins over the layered Tailwind utilities, so the
+   many `focus-visible:outline-none` call sites cannot suppress the outline. */
+@media (forced-colors: active) {
+  /* Current, pressed, active and highlighted items were background plates.
+     Declared before focus so a focused item shows focus, not selection. */
+  [aria-current="page"],
+  [aria-current="true"],
+  [aria-pressed="true"],
+  [role="tab"][data-state="active"],
+  [role="option"][aria-selected="true"],
+  [data-highlighted] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  :focus-visible,
+  [data-task-row]:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 1px;
+  }
+
+  /* An inset ring marks a control inside a clipping container; an outset
+     outline would be cut off there. */
+  [class*="ring-inset"]:focus-visible {
+    outline-offset: -2px;
+  }
+
+  /* Option labels that wrap a visually hidden radio carry its focus. */
+  :has(> input.sr-only:focus-visible) {
+    outline: 2px solid Highlight;
+    outline-offset: 1px;
+  }
+
+  .ui-checkbox {
+    forced-color-adjust: none;
+    border-color: CanvasText;
+    background-color: Canvas;
+  }
+
+  .ui-checkbox:checked,
+  .ui-checkbox:indeterminate {
+    border-color: Highlight;
+    background-color: Highlight;
+  }
+
+  .ui-checkbox::after {
+    background-color: HighlightText;
+  }
+
+  .ui-checkbox:disabled {
+    border-color: GrayText;
+  }
+
+  .ui-checkbox:disabled:checked,
+  .ui-checkbox:disabled:indeterminate {
+    background-color: GrayText;
+  }
+
+  .ui-switch {
+    forced-color-adjust: none;
+    border-color: CanvasText;
+    background-color: Canvas;
+  }
+
+  .ui-switch > span {
+    background-color: CanvasText;
+  }
+
+  .ui-switch[aria-checked="true"] {
+    border-color: Highlight;
+    background-color: Highlight;
+  }
+
+  .ui-switch[aria-checked="true"] > span {
+    background-color: HighlightText;
+  }
+
+  .ui-switch:disabled {
+    border-color: GrayText;
+  }
+
+  .ui-switch:disabled > span {
+    background-color: GrayText;
+  }
+
+  /* Progress is data: keep the track and the multi-tone chunk fills in their
+     own colors, frame the track, and paint single fills in the system
+     selection color the native progress bar uses. */
+  [role="progressbar"] {
+    forced-color-adjust: none;
+    outline: 1px solid CanvasText;
+  }
+
+  [data-progress-fill] {
+    background-color: Highlight;
+    background-image: none;
+    box-shadow: none;
+  }
+
+  [data-progress-fill="inactive"] {
+    background-color: GrayText;
+  }
+
+  .progress-sheen::after {
+    display: none;
   }
 }

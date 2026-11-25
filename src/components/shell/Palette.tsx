@@ -461,7 +461,7 @@ export function Palette({
             ) : (
               groupedCommands.map((entry) => (
                 <div key={entry.group} className="py-1">
-                  <p className="px-2 pb-1 text-[11px] font-semibold text-text-muted">
+                  <p className="px-2 pb-1 text-2xs font-semibold text-text-muted">
                     {t(`palette.groups.${entry.group}`)}
                   </p>
                   <div className="space-y-1">
@@ -543,7 +543,7 @@ function CommandRow({
         </span>
       </span>
       {command.shortcut ? (
-        <kbd className="shrink-0 rounded border border-border-subtle px-1.5 py-0.5 font-mono text-[10px] text-text-muted">
+        <kbd className="shrink-0 rounded border border-border-subtle px-1.5 py-0.5 font-mono text-2xs text-text-muted">
           {command.shortcut}
         </kbd>
       ) : null}

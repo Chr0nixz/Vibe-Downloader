@@ -104,7 +104,8 @@ Rules:
 
 - Use fixed rem sizes, not viewport-scaled type.
 - Body copy should stay within 65 to 75 characters when prose is shown.
-- Dense UI labels may be compact, but must remain readable at 100 percent scaling.
+- Dense UI labels may be compact, but must remain readable at 100 percent scaling. The floor is `text-2xs` (11px); never set an arbitrary smaller size. The 64px floating ball is the one exception, at 10px (9px only for a speed value of nine or more characters), because its full status is in its tooltip and accessible label.
+- The main window zooms with Ctrl/Cmd `+`/`-`/`0` (`zoomHotkeysEnabled`), so layouts must hold when zoom pushes the window into a narrower breakpoint.
 - Download speed, ETA, file size, percentages, and connection counts must not cause layout jitter.
 
 ## Layout
@@ -229,8 +230,9 @@ Default view should summarize diagnosis in plain language. Detail view can expos
 - Keyboard navigation must cover all primary workflows.
 - Command palette is an accelerator, not the only path.
 - All state changes need accessible text equivalents.
-- Minimum touch or click target should be 32 px for desktop dense UI and 40 px where practical.
+- Minimum touch or click target should be 32 px for desktop dense UI and 40 px where practical; below the `md` breakpoint it is 44 px (the compact density preset keeps 36 px).
 - Text contrast should meet WCAG AA.
+- Windows Contrast themes (`forced-colors`) remove box-shadows and repaint backgrounds. Any state drawn only as a ring, plate, or fill (focus, selection, pressed, checkbox, switch, progress) needs a system-color rule in the forced-colors block at the end of `globals.css`.
 - The chunk heatmap needs a textual summary and tooltip details.
 
 ## Design Bans

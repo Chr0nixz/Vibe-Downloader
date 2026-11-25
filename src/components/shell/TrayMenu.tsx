@@ -176,11 +176,11 @@ export function TrayMenu() {
                 A failed tray action takes the same line, so the window keeps
                 the fixed height the native side sizes it to. */}
             {failed ? (
-              <p role="alert" className="truncate text-[11px] leading-4 text-status-danger">
+              <p role="alert" className="truncate text-2xs leading-4 text-status-danger">
                 {t("toast.actionFailed")}
               </p>
             ) : (
-              <p role="status" className="flex min-w-0 items-center gap-1 text-[11px] leading-4" title={statusTitle}>
+              <p role="status" className="flex min-w-0 items-center gap-1 text-2xs leading-4" title={statusTitle}>
                 {attentionTone ? (
                   <>
                     {attentionTone === "danger" ? (
@@ -243,7 +243,7 @@ export function TrayMenu() {
             onClick={() => void run("resumeAll", () => bulkTaskActionGlobal("resume"))}
           />
           <div className="px-2 pb-1 pt-1.5">
-            <div className="flex items-baseline justify-between gap-2 text-[11px] leading-4">
+            <div className="flex items-baseline justify-between gap-2 text-2xs leading-4">
               <span id="tray-speed-limit-label" className="text-text-muted">
                 {t("trayMenu.speedLimit")}
               </span>
@@ -266,7 +266,7 @@ export function TrayMenu() {
                     aria-checked={checked}
                     disabled={!settings || pendingAction === pendingKey}
                     className={cn(
-                      "h-6 min-w-0 flex-auto whitespace-nowrap rounded px-1 text-[11px] font-medium tabular-nums outline-none transition duration-ui ease-out focus-visible:ring-2 focus-visible:ring-accent-primary disabled:opacity-60",
+                      "h-6 min-w-0 flex-auto whitespace-nowrap rounded px-1 text-2xs font-medium tabular-nums outline-none transition duration-ui ease-out focus-visible:ring-2 focus-visible:ring-accent-primary disabled:opacity-60",
                       checked
                         ? "bg-surface-overlay text-text-primary shadow-[var(--shadow-raised)]"
                         : "text-text-secondary hover:text-text-primary",

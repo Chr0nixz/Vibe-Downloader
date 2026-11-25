@@ -83,7 +83,7 @@ export function SpeedLimitControl({ open, onOpenChange }: { open: boolean; onOpe
         <Button
           type="button"
           variant="ghost"
-          className="h-8 min-w-0 shrink-0 gap-1.5 px-1.5 text-[11px] font-normal text-text-muted hover:text-text-primary md:text-xs"
+          className="h-8 min-w-0 shrink-0 gap-1.5 px-1.5 text-2xs font-normal text-text-muted hover:text-text-primary md:text-xs"
           aria-label={t("statusBar.changeSpeedLimit")}
           title={label}
           disabled={!settings || saving}
@@ -115,7 +115,7 @@ export function SpeedLimitControl({ open, onOpenChange }: { open: boolean; onOpe
         <div className="mt-1.5 border-t border-border-subtle pt-1.5">
           <label
             htmlFor="status-bar-custom-speed-limit"
-            className="block px-2 py-1 text-[11px] font-medium text-text-muted"
+            className="block px-2 py-1 text-2xs font-medium text-text-muted"
           >
             {t("speedLimit.custom")}
           </label>

@@ -37,6 +37,7 @@ import {
   settingsSearchHasResults,
   settingsSectionMatchesQuery,
 } from "@/components/settings/settings-search";
+import { UpdateProgressBar } from "@/components/shell/UpdateProgressBar";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -89,7 +90,7 @@ import {
   updateBrowserCaptureSettings,
   updateSettings,
 } from "@/lib/tauri";
-import { cn, formatBytes, formatSpeed } from "@/lib/utils";
+import { cn, formatSpeed } from "@/lib/utils";
 
 const log = createLogger("settings");
 
@@ -2234,7 +2235,7 @@ export function SettingsPage() {
                   </div>
 
                   {updater.status === "downloading" && updater.progress ? (
-                    <UpdateProgressBar updater={updater} />
+                    <UpdateProgressBar progress={updater.progress} className="mt-3" />
                   ) : null}
 
                   {updater.status === "available" && updater.releaseNotes ? (
@@ -2383,7 +2384,7 @@ function SettingsSection({
           <span className="flex min-w-0 flex-wrap items-center gap-2">
             <span>{title}</span>
             {summary ? (
-              <span className="min-w-0 truncate rounded-full bg-surface-raised px-2 py-0.5 text-[11px] font-medium text-text-muted">
+              <span className="min-w-0 truncate rounded-full bg-surface-raised px-2 py-0.5 text-2xs font-medium text-text-muted">
                 {summary}
               </span>
             ) : null}
@@ -2762,46 +2763,6 @@ function UpdateStatusBadge({ updater }: { updater: UpdaterSnapshot }) {
     );
   }
   return <span className="text-sm text-text-muted">{t("settings.checkForUpdates")}</span>;
-}
-
-function UpdateProgressBar({ updater }: { updater: UpdaterSnapshot }) {
-  const { t } = useTranslation();
-  const progress = updater.progress;
-  if (!progress) return null;
-
-  const downloaded = progress.downloadedBytes;
-  const total = progress.totalBytes;
-  const percent = total && total > 0 ? Math.min(100, Math.round((downloaded / total) * 100)) : null;
-
-  const label =
-    total && total > 0
-      ? t("settings.updateProgress", {
-          downloaded: formatBytes(downloaded),
-          total: formatBytes(total),
-        })
-      : t("settings.updateProgressUnknown", { downloaded: formatBytes(downloaded) });
-
-  return (
-    <div className="mt-3 flex flex-col gap-1.5">
-      <div className="flex items-center justify-between text-xs text-text-muted">
-        <span>{label}</span>
-        {percent !== null ? <span className="font-mono tabular-nums">{percent}%</span> : null}
-      </div>
-      <div
-        className="h-1.5 w-full overflow-hidden rounded-full bg-surface-root"
-        role="progressbar"
-        aria-label={label}
-        aria-valuenow={percent ?? 0}
-        aria-valuemin={0}
-        aria-valuemax={100}
-      >
-        <div
-          className="h-full w-full origin-left rounded-full bg-accent-primary transition-transform duration-ui motion-reduce:transition-none"
-          style={{ transform: `scaleX(${percent == null ? 1 : Math.max(0, Math.min(1, percent / 100))})` }}
-        />
-      </div>
-    </div>
-  );
 }
 
 function formatReleaseDate(isoDate: string): string {

@@ -530,7 +530,7 @@ function TaskDetailsHeader({
           </TooltipTrigger>
           <TooltipContent>
             {t("taskDetails.close")}
-            <kbd className="ml-2 font-mono text-[11px] opacity-70">Esc</kbd>
+            <kbd className="ml-2 font-mono text-2xs opacity-70">Esc</kbd>
           </TooltipContent>
         </Tooltip>
       ) : null}
@@ -944,7 +944,7 @@ function CapabilityChips({ task }: { task: Task }) {
         <li
           key={chip.labelKey}
           className={cn(
-            "rounded-full border px-2 py-0.5 text-[11px] font-medium leading-4",
+            "rounded-full border px-2 py-0.5 text-2xs font-medium leading-4",
             chip.tone === "warning"
               ? "border-border-warning-subtle bg-status-warning/10 text-status-warning"
               : "border-border-subtle text-text-secondary",
@@ -1022,7 +1022,7 @@ function ChecksumRow({
         <div className="flex items-center gap-2">
           <span className="font-semibold text-text-primary">{formatAlgorithm(checksum.algorithm)}</span>
           {checksum.weak ? (
-            <span className="rounded bg-status-warning/15 px-1.5 py-0.5 text-[10px] text-status-warning">
+            <span className="rounded bg-status-warning/15 px-1.5 py-0.5 text-2xs text-status-warning">
               {t("taskDetails.weakAlgorithm")}
             </span>
           ) : null}
@@ -1031,14 +1031,14 @@ function ChecksumRow({
           type="button"
           size="sm"
           variant="ghost"
-          className="px-2 text-[11px]"
+          className="px-2 text-2xs"
           onClick={onVerify}
           disabled={verifying || disabled}
         >
           {verifying ? "…" : t("taskDetails.verifyHash")}
         </Button>
       </div>
-      <div className="mt-1 font-mono text-[11px] text-text-secondary">
+      <div className="mt-1 font-mono text-2xs text-text-secondary">
         <div className="truncate" title={checksum.expectedHash}>
           <span className="text-text-muted">{t("taskDetails.expectedHash")} </span>
           {checksum.expectedHash}
@@ -1053,12 +1053,12 @@ function ChecksumRow({
       {match !== null ? (
         <p
           role="status"
-          className={cn("mt-1 text-[11px] font-medium", match ? "text-status-success" : "text-status-danger")}
+          className={cn("mt-1 text-2xs font-medium", match ? "text-status-success" : "text-status-danger")}
         >
           {match ? t("taskDetails.checksumMatch") : t("taskDetails.checksumMismatch")}
         </p>
       ) : null}
-      {checksum.errorMessage ? <RecordedError raw={checksum.errorMessage} className="mt-1 text-[11px]" /> : null}
+      {checksum.errorMessage ? <RecordedError raw={checksum.errorMessage} className="mt-1 text-2xs" /> : null}
     </div>
   );
 }
@@ -1146,7 +1146,7 @@ function HashPanel({
           {verifying ? t("taskDetails.verifyingHash") : t("taskDetails.verifyHash")}
         </Button>
       </div>
-      <div className="mt-2 grid gap-1 font-mono text-[11px] text-text-secondary">
+      <div className="mt-2 grid gap-1 font-mono text-2xs text-text-secondary">
         <span className="break-all">
           {t("taskDetails.expectedHash")} {task.expectedHashSha256 ?? state?.expectedSha256}
         </span>
@@ -1189,12 +1189,12 @@ function MetalinkFilesPanel({ task }: { task: Task }) {
             <div key={file.id} className="border-t border-border-divider py-2 first:border-t-0 first:pt-0">
               <div className="flex items-start justify-between gap-2">
                 <div
-                  className="min-w-0 flex-1 truncate font-mono text-[11px] text-text-secondary"
+                  className="min-w-0 flex-1 truncate font-mono text-2xs text-text-secondary"
                   title={file.relativePath}
                 >
                   {file.relativePath || file.fileName}
                 </div>
-                <span className="shrink-0 text-[11px] text-text-muted">{t(`task.status.${file.status}`)}</span>
+                <span className="shrink-0 text-2xs text-text-muted">{t(`task.status.${file.status}`)}</span>
               </div>
               <ProgressBar
                 value={progress}
@@ -1202,7 +1202,7 @@ function MetalinkFilesPanel({ task }: { task: Task }) {
                 active={file.status === "downloading" || file.status === "retrying"}
                 className="mt-1.5"
               />
-              <div className="mt-1 flex justify-between font-mono text-[10px] text-text-muted">
+              <div className="mt-1 flex justify-between font-mono text-2xs text-text-muted">
                 <span>{formatPercent(file.downloadedBytes, total)}</span>
                 <span>
                   {formatBytes(file.downloadedBytes)} / {formatBytes(total)}
@@ -1242,29 +1242,29 @@ function MetalinkMirrorPanel({
           >
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-2">
-                <span className={cn("text-[11px] font-medium", mirrorTone(mirror.status))}>{mirror.status}</span>
+                <span className={cn("text-2xs font-medium", mirrorTone(mirror.status))}>{mirror.status}</span>
                 {mirror.location ? (
-                  <span className="text-[10px] text-text-muted">
+                  <span className="text-2xs text-text-muted">
                     {t("taskDetails.mirrorLocation")}: {mirror.location}
                   </span>
                 ) : null}
                 {mirror.failureCount > 0 ? (
-                  <span className="text-[10px] text-status-danger">
+                  <span className="text-2xs text-status-danger">
                     {t("taskDetails.mirrorFailures", { count: mirror.failureCount })}
                   </span>
                 ) : null}
               </div>
-              <div className="mt-0.5 truncate font-mono text-[11px] text-text-secondary" title={mirror.url}>
+              <div className="mt-0.5 truncate font-mono text-2xs text-text-secondary" title={mirror.url}>
                 {mirror.url}
               </div>
-              {mirror.lastError ? <RecordedError raw={mirror.lastError} className="mt-0.5 text-[10px]" /> : null}
+              {mirror.lastError ? <RecordedError raw={mirror.lastError} className="mt-0.5 text-2xs" /> : null}
             </div>
             {canRetry ? (
               <Button
                 type="button"
                 size="sm"
                 variant="ghost"
-                className="shrink-0 px-2 text-[10px]"
+                className="shrink-0 px-2 text-2xs"
                 onClick={() => onRetryMirror(mirror.url)}
               >
                 {t("taskDetails.mirrorRetry")}
@@ -1460,7 +1460,7 @@ function TorrentRuntimePanel({
           <div className="min-w-0">
             <div className="text-xs font-medium text-text-muted">{t("taskDetails.btFiles")}</div>
             {requiresFileSelection ? (
-              <p className="mt-1 text-[11px] leading-4 text-status-warning">{t("errors.btFileSelectionRequired")}</p>
+              <p className="mt-1 text-2xs leading-4 text-status-warning">{t("errors.btFileSelectionRequired")}</p>
             ) : null}
           </div>
           <Button
@@ -1521,7 +1521,7 @@ function TorrentRuntimePanel({
       <div className="space-y-2">
         <div className="flex items-center justify-between gap-3 px-1">
           <span className="text-xs font-medium text-text-secondary">{t("taskDetails.btRuntime")}</span>
-          <span className="text-[11px] text-text-muted">{t("taskDetails.btSpeedLimitUnsupported")}</span>
+          <span className="text-2xs text-text-muted">{t("taskDetails.btSpeedLimitUnsupported")}</span>
         </div>
         <p className="rounded-md border border-border-divider bg-surface-root/50 px-3 py-2 text-xs text-text-secondary">
           {t("taskDetails.btNoRuntime")}
@@ -1535,7 +1535,7 @@ function TorrentRuntimePanel({
     <div className="space-y-2">
       <div className="flex items-center justify-between gap-3 px-1">
         <span className="text-xs font-medium text-text-secondary">{t("taskDetails.btRuntime")}</span>
-        <span className="text-[11px] text-text-muted">
+        <span className="text-2xs text-text-muted">
           {snapshot.seedingEnabled ? t("taskDetails.btSeedingEnabled") : t("taskDetails.btSeedingDisabled")}
         </span>
       </div>
@@ -1600,7 +1600,7 @@ function TorrentRuntimePanel({
         {(snapshot.trackers ?? []).length > 0 ? (
           <div className="rounded-md bg-surface-root/50 px-3 py-2 text-xs">
             <div className="mb-1 font-medium text-text-muted">{t("taskDetails.btTrackers")}</div>
-            <p className="mb-2 text-[11px] text-text-muted">{t("taskDetails.btTrackersConfiguredOnly")}</p>
+            <p className="mb-2 text-2xs text-text-muted">{t("taskDetails.btTrackersConfiguredOnly")}</p>
             <div className="space-y-1">
               {(snapshot.trackers ?? []).slice(0, 5).map((tracker) => (
                 <div key={tracker.url} className="flex items-center justify-between gap-2">
@@ -1679,7 +1679,7 @@ function TorrentRuntimePanel({
         ) : null}
         <div className="space-y-2 rounded-md bg-surface-root/50 px-3 py-2">
           <div className="text-xs font-medium text-text-muted">{t("taskDetails.btSeedingLimits")}</div>
-          <p className="text-[11px] text-text-muted">{t("taskDetails.btSeedingLimitsHint")}</p>
+          <p className="text-2xs text-text-muted">{t("taskDetails.btSeedingLimitsHint")}</p>
           <div className="grid grid-cols-2 gap-2">
             <label className="space-y-1 text-xs text-text-muted" htmlFor="bt-seed-ratio-limit">
               <span>{t("taskDetails.btSeedRatioLimit")}</span>
@@ -1891,7 +1891,7 @@ function TaskNetworkAuthorizationPanel({ task }: { task: Task }) {
           {t("taskDetails.revokeNetworkAuthorization")}
         </Button>
       </div>
-      <p className="text-[11px] text-text-muted">
+      <p className="text-2xs text-text-muted">
         {grants.map((grant) => `${grant.authority} (${grant.addresses.join(", ")})`).join(" · ")}
       </p>
       {error ? <p className="text-xs text-status-danger">{error}</p> : null}
@@ -1959,7 +1959,7 @@ function TaskTransferPanel({ task }: { task: Task }) {
       <div className="flex items-start justify-between gap-3">
         <div>
           <div className="text-xs font-medium text-text-secondary">{t("taskDetails.transferSettings")}</div>
-          <div className="mt-0.5 text-[11px] text-text-muted">
+          <div className="mt-0.5 text-2xs text-text-muted">
             {task.status === "downloading" || task.status === "retrying"
               ? t("taskDetails.transferSettingsRunningHint")
               : t("taskDetails.transferSettingsHint")}
@@ -2033,7 +2033,7 @@ function TaskTransferPanel({ task }: { task: Task }) {
           </div>
         </div>
       </div>
-      <div className="flex items-center justify-between gap-3 text-[11px] text-text-muted">
+      <div className="flex items-center justify-between gap-3 text-2xs text-text-muted">
         <span>
           {task.taskSpeedLimitBps
             ? t("taskDetails.currentTaskSpeedLimit", {
@@ -2111,7 +2111,7 @@ function TaskProxyPanel({ task }: { task: Task }) {
     <div className="space-y-2 rounded-md border border-border-subtle bg-surface-raised/40 p-3">
       <div className="flex items-center justify-between gap-3">
         <span className="text-xs font-medium text-text-secondary">{t("taskDetails.taskProxy")}</span>
-        <span className="text-[11px] text-text-muted">
+        <span className="text-2xs text-text-muted">
           {settings?.proxyPasswordSaved ? t("taskDetails.proxyPasswordSaved") : t("taskDetails.proxyPasswordNotSaved")}
         </span>
       </div>
@@ -2193,7 +2193,7 @@ function TaskProxyPanel({ task }: { task: Task }) {
         </p>
       ) : null}
       <div className="flex items-center justify-between gap-2">
-        <p className="text-[11px] text-text-muted">{t("taskDetails.taskProxyHint")}</p>
+        <p className="text-2xs text-text-muted">{t("taskDetails.taskProxyHint")}</p>
         <Button
           type="button"
           size="sm"
@@ -2363,7 +2363,7 @@ const EventList = memo(function EventList({
                   defaultValue: event.eventType,
                 })}
               </span>
-              <time className="shrink-0 font-mono text-[11px] text-text-muted">{formatEventTime(event.createdAt)}</time>
+              <time className="shrink-0 font-mono text-2xs text-text-muted">{formatEventTime(event.createdAt)}</time>
             </div>
             {event.payload ? <EventPayload payload={event.payload} /> : null}
           </li>
@@ -2389,7 +2389,7 @@ function EventPayload({ payload }: { payload: string }) {
 function TechnicalDetails({ raw }: { raw: string }) {
   const { t } = useTranslation();
   return (
-    <details className="mt-1 text-[11px] text-text-muted">
+    <details className="mt-1 text-2xs text-text-muted">
       <summary className="cursor-default select-none hover:text-text-secondary">
         {t("recovery.technicalDetails")}
       </summary>
@@ -2459,16 +2459,16 @@ const RequestList = memo(function RequestList({
             <li key={request.id} className="rounded-md border border-border-subtle bg-surface-raised/50 px-3 py-2">
               <div className="flex items-start justify-between gap-3">
                 <span className="font-mono text-text-primary">
-                  <span className="mr-2 inline-flex rounded bg-surface-hover px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-text-secondary">
+                  <span className="mr-2 inline-flex rounded bg-surface-hover px-1.5 py-0.5 text-2xs font-medium uppercase tracking-wide text-text-secondary">
                     {request.method}
                   </span>
                   {request.statusCode ?? t("taskDetails.requestFailed")}
                 </span>
-                <time className="shrink-0 font-mono text-[11px] text-text-muted">
+                <time className="shrink-0 font-mono text-2xs text-text-muted">
                   {formatEventTime(request.createdAt)}
                 </time>
               </div>
-              <p className="mt-1 break-all font-mono text-[11px] text-text-secondary">{request.url}</p>
+              <p className="mt-1 break-all font-mono text-2xs text-text-secondary">{request.url}</p>
               <div className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-text-muted">
                 <span>{t("taskDetails.requestRange")}</span>
                 <span className="truncate text-right font-mono text-text-secondary" title={request.rangeHeader ?? "-"}>
@@ -2495,7 +2495,7 @@ const RequestList = memo(function RequestList({
                 <span className="text-right font-mono text-text-secondary">{request.retryCount}</span>
               </div>
               {httpFields && request.etag ? (
-                <p className="mt-2 break-all font-mono text-[11px] text-text-muted">ETag {request.etag}</p>
+                <p className="mt-2 break-all font-mono text-2xs text-text-muted">ETag {request.etag}</p>
               ) : null}
               {request.errorMessage ? <RecordedError raw={request.errorMessage} className="mt-2" /> : null}
             </li>
@@ -2559,7 +2559,7 @@ const HlsSegmentList = memo(function HlsSegmentList({
               </span>
               <span className="shrink-0 text-text-secondary">{t(`segment.status.${segment.status}`)}</span>
             </div>
-            <p className="mt-1 break-all font-mono text-[11px] text-text-secondary">{segment.uri}</p>
+            <p className="mt-1 break-all font-mono text-2xs text-text-secondary">{segment.uri}</p>
             <div className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-text-muted">
               <span>{sequenceLabel}</span>
               <span className="text-right font-mono text-text-secondary">{segment.mediaSequence}</span>
@@ -2630,7 +2630,7 @@ const DashSegmentList = memo(function DashSegmentList({
               </span>
               <span className="shrink-0 text-text-secondary">{t(`segment.status.${segment.status}`)}</span>
             </div>
-            <p className="mt-1 break-all font-mono text-[11px] text-text-secondary">{segment.uri}</p>
+            <p className="mt-1 break-all font-mono text-2xs text-text-secondary">{segment.uri}</p>
             <div className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-text-muted">
               <span>{trackLabel}</span>
               <span className="text-right font-mono text-text-secondary">{segment.trackKind}</span>

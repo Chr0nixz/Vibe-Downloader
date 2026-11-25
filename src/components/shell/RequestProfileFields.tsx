@@ -18,7 +18,7 @@ export function RequestProfileFields({
   return (
     <div className="space-y-2">
       <span className="text-xs font-medium text-text-secondary">{t("requestProfile.title")}</span>
-      <p id={hintId} className="text-[11px] leading-4 text-text-muted">
+      <p id={hintId} className="text-2xs leading-4 text-text-muted">
         {t("requestProfile.hint")}
       </p>
       <label htmlFor={`${idPrefix}-ua`} className="flex flex-col gap-1 text-xs text-text-muted">

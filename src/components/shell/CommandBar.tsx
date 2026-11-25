@@ -154,7 +154,7 @@ export function CommandBar({
           ) : (
             <>
               <span>{t("commandBar.newDownload")}</span>
-              <kbd className="ml-1.5 rounded border border-border-subtle bg-surface-root px-1.5 py-0.5 font-mono text-[10px] font-semibold text-text-secondary">
+              <kbd className="ml-1.5 rounded border border-border-subtle bg-surface-root px-1.5 py-0.5 font-mono text-2xs font-semibold text-text-secondary">
                 {formatShortcut("mod+N", platform)}
               </kbd>
             </>
@@ -228,7 +228,7 @@ export function CommandBar({
             // Where the field's own shortcut lives; gone once typing starts.
             <kbd
               aria-hidden
-              className="pointer-events-none absolute right-2 top-1/2 hidden -translate-y-1/2 rounded border border-border-subtle bg-surface-base px-1.5 py-0.5 font-mono text-[10px] font-semibold text-text-muted transition-opacity duration-ui peer-focus-visible:opacity-0 md:block"
+              className="pointer-events-none absolute right-2 top-1/2 hidden -translate-y-1/2 rounded border border-border-subtle bg-surface-base px-1.5 py-0.5 font-mono text-2xs font-semibold text-text-muted transition-opacity duration-ui peer-focus-visible:opacity-0 md:block"
             >
               {formatShortcut("mod+F", platform)}
             </kbd>
@@ -265,7 +265,7 @@ export function CommandBar({
         </TooltipTrigger>
         <TooltipContent>
           <span>{t("commandBar.palette")}</span>
-          <kbd className="ml-1.5 rounded border border-border-subtle bg-surface-root px-1.5 py-0.5 font-mono text-[10px] font-semibold text-text-secondary">
+          <kbd className="ml-1.5 rounded border border-border-subtle bg-surface-root px-1.5 py-0.5 font-mono text-2xs font-semibold text-text-secondary">
             {formatShortcut("mod+K", platform)}
           </kbd>
         </TooltipContent>
@@ -280,7 +280,7 @@ export function CommandBar({
           data-no-drag
         >
           {t("commandBar.palette")}
-          <kbd className="ml-1 rounded border border-border-subtle bg-surface-root px-1.5 py-0.5 font-mono text-[10px] font-semibold text-text-secondary">
+          <kbd className="ml-1 rounded border border-border-subtle bg-surface-root px-1.5 py-0.5 font-mono text-2xs font-semibold text-text-secondary">
             {formatShortcut("mod+K", platform)}
           </kbd>
         </Button>

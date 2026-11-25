@@ -5,10 +5,11 @@
 //! in this page come from backend results verbatim; the page never builds one.
 
 import { Archive, CheckCircle2, DatabaseBackup, FolderInput, Loader2, ShieldAlert, TriangleAlert } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogBody,
@@ -61,6 +62,7 @@ function cnIcon(busy: boolean): string {
 
 export function BackupCenter() {
   const { t } = useTranslation();
+  const idPrefix = useId();
   const addToast = useToastStore((s) => s.addToast);
 
   // Export section: live inventory + last export diagnostics.
@@ -379,10 +381,12 @@ export function BackupCenter() {
                 </dl>
                 <RestoreChecks validation={validation} disk={disk ?? "unknown"} />
                 <div className="space-y-1.5 border-t border-border-subtle pt-2">
-                  <label className="flex items-center gap-2 text-sm text-text-secondary">
-                    <input
-                      type="checkbox"
-                      className="h-4 w-4"
+                  <label
+                    htmlFor={`${idPrefix}-remap`}
+                    className="flex min-h-8 cursor-pointer items-center gap-2 text-sm text-text-secondary"
+                  >
+                    <Checkbox
+                      id={`${idPrefix}-remap`}
                       checked={remapEnabled}
                       onChange={(event) => setRemapEnabled(event.target.checked)}
                     />
@@ -447,10 +451,14 @@ export function BackupCenter() {
             <div className="space-y-1.5 rounded-md border border-border-subtle bg-surface-base px-3 py-2.5 text-sm">
               <p className="text-xs text-text-muted">{t("backupCenter.subsetDescription")}</p>
               {SUBSET_FIELD_ORDER.map((field) => (
-                <label key={field} className="flex items-start gap-2 text-sm text-text-secondary">
-                  <input
-                    type="checkbox"
-                    className="mt-0.5 h-4 w-4"
+                <label
+                  key={field}
+                  htmlFor={`${idPrefix}-subset-${field}`}
+                  className="flex cursor-pointer items-start gap-2 py-1 text-sm text-text-secondary"
+                >
+                  <Checkbox
+                    id={`${idPrefix}-subset-${field}`}
+                    className="mt-0.5"
                     checked={subsetSelection[field]}
                     onChange={(event) =>
                       setSubsetSelection((previous) => ({

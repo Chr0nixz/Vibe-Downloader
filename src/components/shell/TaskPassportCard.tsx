@@ -143,7 +143,7 @@ export function TaskPassportCard({
   if (error) {
     return (
       <div className="rounded-md border border-border-subtle bg-surface-raised/40 p-3 text-xs">
-        <p role="alert" className="text-[11px] text-status-danger">
+        <p role="alert" className="text-2xs text-status-danger">
           {t("taskDetails.passport.loadFailed")}
         </p>
       </div>
@@ -157,7 +157,7 @@ export function TaskPassportCard({
       <div className="flex items-center justify-between gap-3">
         <div className="min-w-0">
           <span className="font-semibold text-text-primary">{t("taskDetails.passport.title")}</span>
-          <p className="mt-0.5 truncate text-[11px] text-text-muted">{t("taskDetails.passport.subtitle")}</p>
+          <p className="mt-0.5 truncate text-2xs text-text-muted">{t("taskDetails.passport.subtitle")}</p>
         </div>
       </div>
 
@@ -171,7 +171,7 @@ export function TaskPassportCard({
         {passport.checksums.map((checksum) => (
           <div
             key={`${checksum.algorithm}-${checksum.verifiedAt ?? checksum.status}`}
-            className="font-mono text-[11px] text-text-secondary"
+            className="font-mono text-2xs text-text-secondary"
           >
             <div className="truncate" title={checksum.actualHash ?? undefined}>
               <span className="text-text-muted">{checksum.algorithm.toUpperCase()} </span>
@@ -220,14 +220,14 @@ export function TaskPassportCard({
           </div>
         )}
         {fileHash ? (
-          <div className="font-mono text-[11px] text-text-secondary">
+          <div className="font-mono text-2xs text-text-secondary">
             <div className="truncate" title={fileHash.digest}>
               <span className="text-text-muted">
                 {t("taskDetails.passport.fileHashLabel")} ({fileHash.algorithm.toUpperCase()}){" "}
               </span>
               {fileHash.digest}
             </div>
-            <div className="text-[10px] text-text-muted">
+            <div className="text-2xs text-text-muted">
               {fileHash.source === "verified"
                 ? t("taskDetails.passport.fileHashVerified")
                 : t("taskDetails.passport.fileHashComputed")}
@@ -243,7 +243,7 @@ export function TaskPassportCard({
             type="button"
             size="sm"
             variant="outline"
-            className="h-7 px-2 text-[11px]"
+            className="h-7 px-2 text-2xs"
             disabled={computing}
             onClick={() => void handleComputeHash()}
           >
@@ -254,7 +254,7 @@ export function TaskPassportCard({
           type="button"
           size="sm"
           variant="outline"
-          className="h-7 px-2 text-[11px]"
+          className="h-7 px-2 text-2xs"
           onClick={() => void handleExportJson()}
         >
           {t("taskDetails.passport.exportJson")}
@@ -263,7 +263,7 @@ export function TaskPassportCard({
           type="button"
           size="sm"
           variant="outline"
-          className="h-7 px-2 text-[11px]"
+          className="h-7 px-2 text-2xs"
           onClick={() => void handleCopyReport()}
         >
           {t("taskDetails.passport.copyReport")}

@@ -1277,13 +1277,13 @@ export function NewDownloadDialog({
                 </div>
 
                 {shouldShowManifestProtocolHint ? (
-                  <p className="text-[11px] leading-4 text-text-muted">{t("newDownload.manifestProtocolHint")}</p>
+                  <p className="text-2xs leading-4 text-text-muted">{t("newDownload.manifestProtocolHint")}</p>
                 ) : null}
 
                 {isDashProbe ? (
                   <div
                     role="note"
-                    className="rounded-md border border-border-warning bg-status-warning/10 px-3 py-2 text-[11px] leading-4 text-status-warning"
+                    className="rounded-md border border-border-warning bg-status-warning/10 px-3 py-2 text-2xs leading-4 text-status-warning"
                   >
                     <p className="font-medium">{t("newDownload.dashLimitationsTitle")}</p>
                     <p>{t("newDownload.dashLimitationsDescription")}</p>
@@ -1302,14 +1302,14 @@ export function NewDownloadDialog({
                     >
                       {remoteDirectoryLoading ? t("newDownload.probing") : t("newDownload.probeDirectory")}
                     </Button>
-                    <span className="text-[11px] text-text-muted">{t("newDownload.remoteDirectoryHint")}</span>
+                    <span className="text-2xs text-text-muted">{t("newDownload.remoteDirectoryHint")}</span>
                   </div>
                 ) : null}
 
                 {authorizationRequired ? (
                   <div className="rounded-md border border-border-warning bg-status-warning/10 px-3 py-2 text-xs text-status-warning">
                     <p className="font-medium">{t("newDownload.intranetAuthorizationRequired")}</p>
-                    <p className="mt-1 text-[11px]">{t("newDownload.intranetAuthorizationHint")}</p>
+                    <p className="mt-1 text-2xs">{t("newDownload.intranetAuthorizationHint")}</p>
                     <Button
                       type="button"
                       size="sm"
@@ -1434,7 +1434,7 @@ export function NewDownloadDialog({
                 {/* ---- File selection card (from probe) ---- */}
                 {probe ? (
                   <div className="rounded-md border border-border-subtle bg-surface-raised/40 overflow-hidden">
-                    <div className="flex items-center gap-2 border-b border-border-separator px-3 py-1.5 text-[11px] text-text-muted">
+                    <div className="flex items-center gap-2 border-b border-border-separator px-3 py-1.5 text-2xs text-text-muted">
                       <Tooltip>
                         <TooltipTrigger asChild>
                           <span className="cursor-help rounded bg-surface-raised px-1.5 py-0.5 font-medium text-text-secondary">
@@ -1795,7 +1795,7 @@ export function NewDownloadDialog({
                             <span className="block text-xs font-medium text-text-secondary">
                               {t("newDownload.useCredentials")}
                             </span>
-                            <span className="block text-[11px] leading-4 text-text-muted">
+                            <span className="block text-2xs leading-4 text-text-muted">
                               {t("newDownload.useCredentialsHint")}
                             </span>
                           </span>
@@ -1961,7 +1961,7 @@ export function NewDownloadDialog({
                         <span className="block text-xs font-medium text-text-secondary">
                           {t("newDownload.obeySchedule")}
                         </span>
-                        <span className="block text-[11px] leading-4 text-text-muted">
+                        <span className="block text-2xs leading-4 text-text-muted">
                           {t("newDownload.obeyScheduleHint")}
                         </span>
                       </span>
@@ -2136,7 +2136,7 @@ export function NewDownloadDialog({
                         <span className="block text-xs font-medium text-text-secondary">
                           {t("newDownload.useCredentials")}
                         </span>
-                        <span className="block text-[11px] leading-4 text-text-muted">
+                        <span className="block text-2xs leading-4 text-text-muted">
                           {t("newDownload.useCredentialsHint")}
                         </span>
                       </span>
@@ -2203,7 +2203,7 @@ export function NewDownloadDialog({
                         <span className="block text-xs font-medium text-text-secondary">
                           {t("newDownload.obeySchedule")}
                         </span>
-                        <span className="block text-[11px] leading-4 text-text-muted">
+                        <span className="block text-2xs leading-4 text-text-muted">
                           {t("newDownload.obeyScheduleHint")}
                         </span>
                       </span>
@@ -2408,7 +2408,7 @@ function FileRow({
           {displayName}
         </p>
         {hasPath ? (
-          <p className="truncate text-[10px] text-text-muted" title={file.relativePath}>
+          <p className="truncate text-2xs text-text-muted" title={file.relativePath}>
             {file.relativePath.slice(0, file.relativePath.length - displayName.length - 1)}
           </p>
         ) : null}
@@ -2498,7 +2498,7 @@ function HlsTrackPicker({
           type="button"
           aria-expanded={showAll}
           onClick={() => setShowAll((value) => !value)}
-          className="self-start text-[11px] text-accent-primary transition-colors hover:text-accent-primary/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-primary"
+          className="self-start text-2xs text-accent-primary transition-colors hover:text-accent-primary/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-primary"
         >
           {showAll ? t("newDownload.hlsFewerTracks") : t("newDownload.hlsShowMoreTracks", { n: hiddenCount })}
         </button>

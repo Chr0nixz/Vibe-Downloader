@@ -1,8 +1,9 @@
 import { AlertTriangle, HardDrive, Loader2, RotateCcw, Trash2 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogBody,
@@ -61,6 +62,7 @@ type ConfirmTarget =
  */
 export function StorageCenter() {
   const { t } = useTranslation();
+  const idPrefix = useId();
   const addToast = useToastStore((s) => s.addToast);
 
   const [scan, setScan] = useState<StorageScanResult | null>(null);
@@ -425,27 +427,31 @@ export function StorageCenter() {
                       </span>
                     </div>
                     <ul>
-                      {group.items.map((item) => (
-                        <li
-                          key={item.id}
-                          className="flex items-center gap-2 border-b border-border-subtle/60 px-3 py-1.5 text-sm last:border-b-0"
-                        >
-                          <input
-                            type="checkbox"
-                            className="h-3.5 w-3.5 shrink-0 accent-[var(--accent-primary)]"
-                            checked={selectedIds.has(item.id)}
-                            onChange={() => toggleSelected(item.id)}
-                            aria-label={t("storageCenter.selectItem", { name: item.fileName })}
-                          />
-                          <span className="min-w-0 flex-1 truncate" title={item.fileName}>
-                            {item.fileName}
-                          </span>
-                          <span className="shrink-0 text-xs text-text-muted">
-                            {t(STORAGE_REASON_KEYS[item.reason])}
-                          </span>
-                          <span className="w-20 shrink-0 text-right font-mono text-xs text-text-secondary">
-                            {formatBytes(parseBytes(item.bytes))}
-                          </span>
+                      {group.items.map((item, index) => (
+                        <li key={item.id} className="border-b border-border-subtle/60 last:border-b-0">
+                          {/* The whole row is the hit target: a 14px box alone was
+                              under the 32px desktop floor. Item ids are file
+                              paths, so the control id comes from useId instead. */}
+                          <label
+                            htmlFor={`${idPrefix}-${group.kind}-${index}`}
+                            className="flex min-h-9 cursor-pointer items-center gap-2 px-3 py-1.5 text-sm transition-colors duration-ui hover:bg-surface-hover/55"
+                          >
+                            <Checkbox
+                              id={`${idPrefix}-${group.kind}-${index}`}
+                              checked={selectedIds.has(item.id)}
+                              onChange={() => toggleSelected(item.id)}
+                              aria-label={t("storageCenter.selectItem", { name: item.fileName })}
+                            />
+                            <span className="min-w-0 flex-1 truncate" title={item.fileName}>
+                              {item.fileName}
+                            </span>
+                            <span className="shrink-0 text-xs text-text-muted">
+                              {t(STORAGE_REASON_KEYS[item.reason])}
+                            </span>
+                            <span className="w-20 shrink-0 text-right font-mono text-xs text-text-secondary">
+                              {formatBytes(parseBytes(item.bytes))}
+                            </span>
+                          </label>
                         </li>
                       ))}
                     </ul>
@@ -498,7 +504,7 @@ export function StorageCenter() {
                 <PopoverTrigger asChild>
                   <button
                     type="button"
-                    className="rounded-sm underline decoration-dotted hover:text-text-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-primary"
+                    className="inline-flex min-h-8 items-center rounded-sm px-1.5 underline decoration-dotted underline-offset-2 hover:text-text-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-primary"
                   >
                     {t("storageCenter.aboutCleanup")}
                   </button>

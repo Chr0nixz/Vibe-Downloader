@@ -174,10 +174,7 @@ export function Sidebar({ onNewDownload }: { onNewDownload?: () => void }) {
         >
           <div className="flex min-h-0 flex-1 flex-col items-stretch justify-start gap-0.5 overflow-y-auto">
             <span
-              className={cn(
-                "hidden px-3 py-1 text-[11px] font-medium text-text-muted lg:block",
-                collapsed && "lg:hidden",
-              )}
+              className={cn("hidden px-3 py-1 text-2xs font-medium text-text-muted lg:block", collapsed && "lg:hidden")}
             >
               {t("nav.views")}
             </span>
@@ -211,7 +208,7 @@ export function Sidebar({ onNewDownload }: { onNewDownload?: () => void }) {
                   aria-controls="other-task-views"
                   onClick={() => setOtherViewsExpanded((expanded) => !expanded)}
                   className={cn(
-                    "relative h-auto min-h-12 w-full flex-none flex-col items-center justify-center gap-0.5 px-0 py-1.5 text-[11px] leading-tight",
+                    "relative h-auto min-h-12 w-full flex-none flex-col items-center justify-center gap-0.5 px-0 py-1.5 text-2xs leading-tight",
                     "lg:h-9 lg:min-h-0 lg:flex-row lg:items-center lg:justify-start lg:gap-2 lg:px-3 lg:py-0 lg:text-xs",
                     collapsed && "lg:justify-center lg:px-0",
                     otherViewsActive && [
@@ -269,10 +266,7 @@ export function Sidebar({ onNewDownload }: { onNewDownload?: () => void }) {
             </div>
             <div className="mx-2 my-1 h-px bg-border-subtle/50 lg:mx-3" aria-hidden />
             <span
-              className={cn(
-                "hidden px-3 py-1 text-[11px] font-medium text-text-muted lg:block",
-                collapsed && "lg:hidden",
-              )}
+              className={cn("hidden px-3 py-1 text-2xs font-medium text-text-muted lg:block", collapsed && "lg:hidden")}
             >
               {t("nav.maintenance")}
             </span>
@@ -349,7 +343,7 @@ export function Sidebar({ onNewDownload }: { onNewDownload?: () => void }) {
                 variant="ghost"
                 aria-label={t("nav.more")}
                 className={cn(
-                  "relative flex h-full min-w-0 flex-1 flex-col items-center justify-center gap-0.5 px-0.5 text-[11px] leading-tight",
+                  "relative flex h-full min-w-0 flex-1 flex-col items-center justify-center gap-0.5 px-0.5 text-2xs leading-tight",
                   mobileMoreActive ? "bg-accent-primary/12 font-medium text-accent-primary" : "text-text-secondary",
                 )}
               >
@@ -429,7 +423,7 @@ function NavItem({
             // ── Tablet rail: icon stacked over an 11px label, as in the bottom
             // bar. `isolate` lets the sliding plate sit at -z-10: above the
             // button's own hover fill, below the icon and label.
-            "relative isolate h-auto min-h-12 w-full flex-none flex-col items-center justify-center gap-0.5 px-0 py-1.5 text-[11px] leading-tight",
+            "relative isolate h-auto min-h-12 w-full flex-none flex-col items-center justify-center gap-0.5 px-0 py-1.5 text-2xs leading-tight",
             "lg:h-9 lg:min-h-0 lg:flex-row lg:items-center lg:justify-start lg:gap-3 lg:px-3 lg:py-0 lg:text-xs",
             // ── Collapsed (lg): label and badge are hidden, so center the
             // lone icon within the compact nav column instead of left-aligning it.
@@ -462,9 +456,9 @@ function NavItem({
           {showBadge && (
             <span
               className={cn(
-                "absolute right-0 top-0 inline-flex min-w-4 items-center justify-center rounded-full px-1 text-[10px] font-semibold leading-4 tabular-nums",
-                "lg:static lg:min-w-0 lg:px-1.5 lg:py-0.5 lg:text-[11px] lg:leading-none",
-                compact && "lg:absolute lg:right-0 lg:top-0 lg:min-w-4 lg:px-1 lg:py-0 lg:text-[10px] lg:leading-4",
+                "absolute right-0 top-0 inline-flex min-w-4 items-center justify-center rounded-full px-1 text-2xs font-semibold leading-4 tabular-nums",
+                "lg:static lg:min-w-0 lg:px-1.5 lg:py-0.5 lg:text-2xs lg:leading-none",
+                compact && "lg:absolute lg:right-0 lg:top-0 lg:min-w-4 lg:px-1 lg:py-0 lg:text-2xs lg:leading-4",
                 active ? "bg-accent-primary/20 text-accent-primary" : badgeTone,
               )}
             >
@@ -531,7 +525,7 @@ function MobileBottomItem({
       aria-current={active ? "page" : undefined}
       aria-label={showBadge ? `${label} (${count})` : label}
       className={cn(
-        "relative isolate flex h-full min-w-0 flex-1 flex-col items-center justify-center gap-0.5 px-0.5 text-[11px] leading-tight",
+        "relative isolate flex h-full min-w-0 flex-1 flex-col items-center justify-center gap-0.5 px-0.5 text-2xs leading-tight",
         active ? "font-medium text-accent-primary hover:bg-transparent" : "text-text-secondary",
       )}
     >
@@ -541,7 +535,7 @@ function MobileBottomItem({
       {showBadge ? (
         <span
           className={cn(
-            "absolute right-1 top-1 min-w-4 rounded-full px-1 text-center text-[10px] font-semibold leading-4",
+            "absolute right-1 top-1 min-w-4 rounded-full px-1 text-center text-2xs font-semibold leading-4",
             badgeTone,
           )}
         >

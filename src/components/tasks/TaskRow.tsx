@@ -1258,11 +1258,15 @@ function RowActions({
   return (
     <div
       className={cn(
-        "flex gap-1 [&_[data-row-icon-button]]:h-10 [&_[data-row-icon-button]]:w-10 md:[&_[data-row-icon-button]]:h-8 md:[&_[data-row-icon-button]]:w-8",
-        // Compact shrinks touch targets only below `md` (36px still clears WCAG
-        // 2.5.8); at `md`+ it keeps the shared 32px floor — the two-line rail,
-        // not the buttons, drives compact row height.
-        compact && "[&_[data-row-icon-button]]:h-9 [&_[data-row-icon-button]]:w-9",
+        "flex gap-1 md:[&_[data-row-icon-button]]:h-8 md:[&_[data-row-icon-button]]:w-8",
+        // Below `md` the row is a touch card and takes the 44px narrow target
+        // (DESIGN.md). Compact is the user's explicit density choice and keeps
+        // 36px there (still clear of WCAG 2.5.8); at `md`+ both keep the shared
+        // 32px floor — the two-line rail, not the buttons, drives compact
+        // row height. The two sizes are exclusive so no cascade order decides.
+        compact
+          ? "[&_[data-row-icon-button]]:h-9 [&_[data-row-icon-button]]:w-9"
+          : "[&_[data-row-icon-button]]:h-11 [&_[data-row-icon-button]]:w-11",
         className,
       )}
       data-row-action
@@ -1451,9 +1455,10 @@ const InlineRecovery = memo(function InlineRecovery({
           fixes: moreFixes.map((action) => recoveryActionLabel(task, action, t)).join(", "),
         })
       : undefined;
-  // Every button keeps the 32px height at every width (DESIGN.md minimum for
-  // dense desktop UI).
-  const buttonClass = "px-2 text-xs";
+  // 32px at `md`+ (DESIGN.md minimum for dense desktop UI); below `md` the
+  // row is a touch card, so the band's buttons match its 44px icon targets,
+  // or 36px under the compact preset like the row's own icon buttons.
+  const buttonClass = cn("px-2 text-xs", compact ? "max-md:h-9" : "max-md:h-11");
 
   return (
     // Keep the recovery context attached to the row while using a flat divider;

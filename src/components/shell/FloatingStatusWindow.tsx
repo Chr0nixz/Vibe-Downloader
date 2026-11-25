@@ -139,7 +139,11 @@ export function FloatingStatusWindow() {
     return s === "—" ? "" : s;
   }, [idle, stats.totalSpeed]);
 
-  const compact = speedText.length > 6;
+  // The ball is a 64px circle, so its labels sit under the app's 11px type
+  // floor: 10px holds "3.8 MB/s" inside the ring, and only a 9+ character
+  // value ("123.4 MB/s") drops to 9px. The tooltip and the progressbar's
+  // value text carry the full status at a readable size.
+  const compact = speedText.length > 8;
   // The ball is the one surface left on screen for hours while the window
   // sits in the tray, so it must never look calm while a task waits on the
   // user. "Needs you" is the sidebar's own term: failed plus needs-a-decision.
@@ -292,7 +296,7 @@ export function FloatingStatusWindow() {
           <span
             aria-hidden
             className={cn(
-              "relative z-[1] mb-1 grid h-4 min-w-4 place-items-center rounded-full bg-surface-overlay px-0.5 font-mono text-[9px] font-semibold leading-none tabular-nums ring-[1.5px]",
+              "relative z-[1] mb-1 grid h-4 min-w-4 place-items-center rounded-full bg-surface-overlay px-0.5 font-mono text-[10px] font-semibold leading-none tabular-nums ring-[1.5px]",
               attentionTone === "danger"
                 ? "text-status-danger ring-status-danger"
                 : "text-status-warning ring-status-warning",
@@ -455,7 +459,7 @@ export function FloatingStatusWindow() {
               {attentionTone ? (
                 <NeedsYouLine tone={attentionTone} text={needsYouText} />
               ) : (
-                <span className="text-[9px] leading-none text-text-muted">{Math.round(percent)}%</span>
+                <span className="text-[10px] leading-none text-text-muted">{Math.round(percent)}%</span>
               )}
             </>
           )}
@@ -469,7 +473,7 @@ function NeedsYouLine({ tone, text }: { tone: "danger" | "warning"; text: string
   return (
     <span
       className={cn(
-        "max-w-[3.25rem] truncate text-[9px] font-medium leading-tight",
+        "max-w-[3.25rem] truncate text-[10px] font-medium leading-tight",
         tone === "danger" ? "text-status-danger" : "text-status-warning",
       )}
     >

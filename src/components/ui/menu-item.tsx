@@ -76,9 +76,7 @@ export function MenuContent({
 /** Non-interactive section label inside a menu. */
 export function MenuLabel({ children }: { children: React.ReactNode }) {
   return (
-    <div className="select-none px-2 py-1 text-[11px] font-medium tracking-wide text-text-muted uppercase">
-      {children}
-    </div>
+    <div className="select-none px-2 py-1 text-2xs font-medium tracking-wide text-text-muted uppercase">{children}</div>
   );
 }
 

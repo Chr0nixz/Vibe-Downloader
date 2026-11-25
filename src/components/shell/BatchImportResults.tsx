@@ -100,7 +100,7 @@ export function BatchImportResults({
           {errorKey ? t(errorKey) : (detail ?? t(item.task ? "newDownload.batchCreated" : "newDownload.batchReady"))}
         </span>
         {failedItem && detail && errorKey ? (
-          <details className="text-[11px] text-text-muted">
+          <details className="text-2xs text-text-muted">
             <summary className="cursor-pointer">{t("newDownload.batchErrorDetail")}</summary>
             <pre className="mt-1 whitespace-pre-wrap break-all rounded bg-surface-base/60 p-2 font-mono">{detail}</pre>
           </details>

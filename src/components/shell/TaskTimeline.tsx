@@ -45,17 +45,17 @@ export function TaskTimeline({
     <div className="rounded-md border border-border-subtle bg-surface-raised/40 p-3 text-xs">
       <div className="flex items-center justify-between gap-3">
         <span className="text-text-muted">{t("taskDetails.timeline.title")}</span>
-        <Button type="button" size="sm" variant="ghost" className="h-7 shrink-0 px-2 text-[11px]" onClick={onOpenLogs}>
+        <Button type="button" size="sm" variant="ghost" className="h-7 shrink-0 px-2 text-2xs" onClick={onOpenLogs}>
           {t("taskDetails.timeline.viewAll")}
         </Button>
       </div>
       {error ? (
-        <p role="alert" className="mt-1 text-[11px] text-status-danger">
+        <p role="alert" className="mt-1 text-2xs text-status-danger">
           {error}
         </p>
       ) : null}
       {!error && milestones.length === 0 ? (
-        <p className="mt-2 text-[11px] text-text-muted">{t("taskDetails.timeline.empty")}</p>
+        <p className="mt-2 text-2xs text-text-muted">{t("taskDetails.timeline.empty")}</p>
       ) : null}
       {milestones.length > 0 ? (
         <ol className="mt-2 space-y-1.5">
@@ -76,16 +76,16 @@ export function TaskTimeline({
                       {milestone.labelKey ? t(milestone.labelKey) : milestone.eventType}
                     </span>
                     {milestone.trigger ? (
-                      <span className="rounded bg-surface-raised px-1.5 py-0.5 text-[11px] text-text-muted">
+                      <span className="rounded bg-surface-raised px-1.5 py-0.5 text-2xs text-text-muted">
                         {t(TIMELINE_TRIGGER_KEYS[milestone.trigger])}
                       </span>
                     ) : null}
-                    <span className="ml-auto font-mono text-[11px] tabular-nums text-text-muted">
+                    <span className="ml-auto font-mono text-2xs tabular-nums text-text-muted">
                       {formatDateTime(milestone.createdAt, "dateTime")}
                     </span>
                   </div>
                   {summary ? (
-                    <p className="truncate text-[11px] text-text-muted" title={summary}>
+                    <p className="truncate text-2xs text-text-muted" title={summary}>
                       {summary}
                     </p>
                   ) : null}

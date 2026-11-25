@@ -13,11 +13,12 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
+import { UpdateProgressBar } from "@/components/shell/UpdateProgressBar";
 import { Button } from "@/components/ui/button";
 import { MenuItem, MenuSeparator, RegionContextMenu } from "@/components/ui/menu-item";
 import { useAppUpdater } from "@/hooks/use-app-updater";
 import { formatDateTime } from "@/lib/format-date";
-import { cn, formatBytes } from "@/lib/utils";
+import { cn } from "@/lib/utils";
 import { useToastStore } from "@/stores/toast-store";
 
 const REPO_URL = "https://github.com/Chr0nixz/Vibe-Downloader";
@@ -144,7 +145,9 @@ export function AboutPage({ onOpenOnboarding }: { onOpenOnboarding: () => void }
                   </Button>
                 ) : null}
               </div>
-              {updater.status === "downloading" && updater.progress ? <UpdateProgressBar updater={updater} /> : null}
+              {updater.status === "downloading" && updater.progress ? (
+                <UpdateProgressBar progress={updater.progress} />
+              ) : null}
               {updater.status === "available" && updater.releaseNotes ? (
                 <div className="flex flex-col gap-1">
                   <p className="text-sm font-semibold text-text-muted">{t("about.releaseNotes")}</p>
@@ -311,46 +314,6 @@ function UpdateStatusBadge({ updater }: { updater: UpdaterSnapshot }) {
     );
   }
   return <span className="text-sm text-text-muted">{t("about.checkForUpdates")}</span>;
-}
-
-function UpdateProgressBar({ updater }: { updater: UpdaterSnapshot }) {
-  const { t } = useTranslation();
-  const progress = updater.progress;
-  if (!progress) return null;
-
-  const downloaded = progress.downloadedBytes;
-  const total = progress.totalBytes;
-  const percent = total && total > 0 ? Math.min(100, Math.round((downloaded / total) * 100)) : null;
-
-  const label =
-    total && total > 0
-      ? t("settings.updateProgress", {
-          downloaded: formatBytes(downloaded),
-          total: formatBytes(total),
-        })
-      : t("settings.updateProgressUnknown", { downloaded: formatBytes(downloaded) });
-
-  return (
-    <div className="flex flex-col gap-1.5">
-      <div className="flex items-center justify-between text-xs text-text-muted">
-        <span>{label}</span>
-        {percent !== null ? <span className="font-mono tabular-nums">{percent}%</span> : null}
-      </div>
-      <div
-        className="h-1.5 w-full overflow-hidden rounded-full bg-surface-root"
-        role="progressbar"
-        aria-label={label}
-        aria-valuenow={percent ?? 0}
-        aria-valuemin={0}
-        aria-valuemax={100}
-      >
-        <div
-          className="h-full rounded-full bg-accent-primary transition-[width] duration-ui"
-          style={{ width: `${percent ?? 100}%` }}
-        />
-      </div>
-    </div>
-  );
 }
 
 function formatReleaseDate(isoDate: string): string {
