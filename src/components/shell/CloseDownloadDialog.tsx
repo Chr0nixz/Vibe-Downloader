@@ -61,6 +61,9 @@ export function CloseDownloadDialog({ request, open, onCancel, onAction }: Close
             {request.statsUnavailable
               ? t("closeDialog.statsUnavailable")
               : t("closeDialog.description", {
+                  // `count` selects the plural form; `active` keeps the beta
+                  // locales that still interpolate {{active}} working.
+                  count: request.active,
                   active: request.active,
                   queued: request.queued > 0 ? t("closeDialog.queuedSuffix", { count: request.queued }) : "",
                 })}

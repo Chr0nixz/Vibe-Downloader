@@ -66,10 +66,10 @@ import type {
 import { useIsCompactShell } from "@/hooks/use-shell-layout";
 import { useTaskDetailQueries } from "@/hooks/use-task-detail-queries";
 import { useVisibilityGatedPoll } from "@/hooks/use-visibility-gated-poll";
-import type { TranslationKey } from "@/i18n";
+import i18n, { type TranslationKey } from "@/i18n";
 import { chunkMapCells, hasByteRangeSegments } from "@/lib/chunk-map";
 import { writeClipboardText } from "@/lib/clipboard-write";
-import { errorMessage, localizedErrorMessage, parseAppError } from "@/lib/errors";
+import { localizedErrorMessage, parseAppError } from "@/lib/errors";
 import { formatDateTime } from "@/lib/format-date";
 import { timelinePayloadSummary } from "@/lib/integrity-passport";
 import { createLogger } from "@/lib/logger";
@@ -1058,11 +1058,7 @@ function ChecksumRow({
           {match ? t("taskDetails.checksumMatch") : t("taskDetails.checksumMismatch")}
         </p>
       ) : null}
-      {checksum.errorMessage ? (
-        <p role="alert" className="mt-1 text-[11px] text-status-danger">
-          {checksum.errorMessage}
-        </p>
-      ) : null}
+      {checksum.errorMessage ? <RecordedError raw={checksum.errorMessage} className="mt-1 text-[11px]" /> : null}
     </div>
   );
 }
@@ -1160,11 +1156,7 @@ function HashPanel({
           </span>
         ) : null}
       </div>
-      {error ? (
-        <p role="alert" className="mt-2 text-status-danger">
-          {error}
-        </p>
-      ) : null}
+      {error ? <RecordedError raw={error} className="mt-2" /> : null}
     </div>
   );
 }
@@ -1265,7 +1257,7 @@ function MetalinkMirrorPanel({
               <div className="mt-0.5 truncate font-mono text-[11px] text-text-secondary" title={mirror.url}>
                 {mirror.url}
               </div>
-              {mirror.lastError ? <p className="mt-0.5 text-[10px] text-status-danger">{mirror.lastError}</p> : null}
+              {mirror.lastError ? <RecordedError raw={mirror.lastError} className="mt-0.5 text-[10px]" /> : null}
             </div>
             {canRetry ? (
               <Button
@@ -1622,12 +1614,10 @@ function TorrentRuntimePanel({
           </div>
         ) : null}
         {snapshot.lastErrorMessage ? (
-          <p
-            role="alert"
-            className="rounded-md border border-border-danger bg-status-danger/10 px-3 py-2 text-xs text-status-danger"
-          >
-            {snapshot.lastErrorMessage}
-          </p>
+          <RecordedError
+            raw={snapshot.lastErrorMessage}
+            className="rounded-md border border-border-danger bg-status-danger/10 px-3 py-2 text-xs"
+          />
         ) : null}
         <div className="flex items-center justify-between gap-3 rounded-md bg-surface-root/50 px-3 py-2">
           <Tooltip>
@@ -1870,7 +1860,7 @@ function TaskNetworkAuthorizationPanel({ task }: { task: Task }) {
         if (!cancelled) setView(value);
       })
       .catch((err) => {
-        if (!cancelled) setError(errorMessage(err));
+        if (!cancelled) setError(localizedErrorMessage(err, i18n.t));
       });
     return () => {
       cancelled = true;
@@ -1958,7 +1948,7 @@ function TaskTransferPanel({ task }: { task: Task }) {
       upsertTask(updated);
       addToast({ tone: "success", title: t("taskDetails.transferSaved") });
     } catch (err) {
-      setError(errorMessage(err));
+      setError(localizedErrorMessage(err, t));
     } finally {
       setSaving(false);
     }
@@ -2088,7 +2078,7 @@ function TaskProxyPanel({ task }: { task: Task }) {
         setError(null);
       })
       .catch((err) => {
-        if (!cancelled) setError(errorMessage(err));
+        if (!cancelled) setError(localizedErrorMessage(err, i18n.t));
       });
     return () => {
       cancelled = true;
@@ -2320,7 +2310,7 @@ const SegmentList = memo(function SegmentList({
                   {t("taskDetails.chunkRetries")} {segment.retryCount}
                 </span>
               </div>
-              {segment.lastError ? <p className="text-status-danger">{errorMessage(segment.lastError)}</p> : null}
+              {segment.lastError ? <RecordedError raw={segment.lastError} /> : null}
             </li>
           );
         })}
@@ -2391,14 +2381,39 @@ function EventPayload({ payload }: { payload: string }) {
   return (
     <div className="mt-1 min-w-0">
       <p className="break-words text-text-secondary">{localized}</p>
-      <details className="mt-1 text-[11px] text-text-muted">
-        <summary className="cursor-default select-none hover:text-text-secondary">
-          {t("recovery.technicalDetails")}
-        </summary>
-        <pre className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap break-all rounded bg-surface-root/60 p-2 font-mono text-text-muted">
-          {payload}
-        </pre>
-      </details>
+      <TechnicalDetails raw={payload} />
+    </div>
+  );
+}
+
+function TechnicalDetails({ raw }: { raw: string }) {
+  const { t } = useTranslation();
+  return (
+    <details className="mt-1 text-[11px] text-text-muted">
+      <summary className="cursor-default select-none hover:text-text-secondary">
+        {t("recovery.technicalDetails")}
+      </summary>
+      <pre className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap break-all rounded bg-surface-root/60 p-2 font-mono text-text-muted">
+        {raw}
+      </pre>
+    </details>
+  );
+}
+
+/**
+ * A recorded error inside a diagnostics list or panel. Engines store either
+ * plain text or a structured envelope whose message is an i18n key, so the
+ * stored value is never shown as the sentence: translate it, and keep the raw
+ * value one disclosure away when it differs. Historical entries are not alerts;
+ * announcing every past failure when the tab opens would bury the current state.
+ */
+function RecordedError({ raw, className }: { raw: string; className?: string }) {
+  const { t } = useTranslation();
+  const message = localizedErrorMessage(raw, t);
+  return (
+    <div className={cn("min-w-0", className)}>
+      <p className="break-words text-status-danger">{message}</p>
+      {message !== raw ? <TechnicalDetails raw={raw} /> : null}
     </div>
   );
 }
@@ -2482,11 +2497,7 @@ const RequestList = memo(function RequestList({
               {httpFields && request.etag ? (
                 <p className="mt-2 break-all font-mono text-[11px] text-text-muted">ETag {request.etag}</p>
               ) : null}
-              {request.errorMessage ? (
-                <p role="alert" className="mt-2 text-status-danger">
-                  {request.errorMessage}
-                </p>
-              ) : null}
+              {request.errorMessage ? <RecordedError raw={request.errorMessage} className="mt-2" /> : null}
             </li>
           );
         })}
@@ -2559,11 +2570,7 @@ const HlsSegmentList = memo(function HlsSegmentList({
               <span>{retriesLabel}</span>
               <span className="text-right font-mono text-text-secondary">{segment.retryCount}</span>
             </div>
-            {segment.lastError ? (
-              <p role="alert" className="mt-2 text-status-danger">
-                {segment.lastError}
-              </p>
-            ) : null}
+            {segment.lastError ? <RecordedError raw={segment.lastError} className="mt-2" /> : null}
           </li>
         ))}
       </ol>
@@ -2634,11 +2641,7 @@ const DashSegmentList = memo(function DashSegmentList({
               <span>{retriesLabel}</span>
               <span className="text-right font-mono text-text-secondary">{segment.retryCount}</span>
             </div>
-            {segment.lastError ? (
-              <p role="alert" className="mt-2 text-status-danger">
-                {segment.lastError}
-              </p>
-            ) : null}
+            {segment.lastError ? <RecordedError raw={segment.lastError} className="mt-2" /> : null}
           </li>
         ))}
       </ol>

@@ -591,6 +591,70 @@ describe("TaskDetails", () => {
     expect(screen.getByText("taskDetails.ftpSegmentSummary")).toBeInTheDocument();
   });
 
+  it("translates recorded segment and request errors and keeps the raw envelope as technical detail", async () => {
+    const user = userEvent.setup();
+    const envelope = JSON.stringify({
+      code: "resume_unavailable",
+      message: "taskDiagnostics.resumeUnavailable",
+      recoverable: true,
+      actions: ["restart"],
+    });
+    const task = makeTask("task-recorded-errors", "driver.exe", { status: "failed" });
+    mocks.listSegmentsPage.mockResolvedValue({
+      items: [
+        {
+          id: "seg-err",
+          taskId: task.id,
+          fileId: null,
+          unitKind: "range",
+          rangeStart: 0,
+          rangeEnd: 999,
+          downloadedUntil: 100,
+          speedBps: 0,
+          status: "failed",
+          retryCount: 2,
+          lastError: envelope,
+        },
+      ],
+      nextCursor: null,
+    });
+    mocks.listTaskRequestsPage.mockResolvedValue({
+      items: [
+        {
+          id: "req-err",
+          taskId: task.id,
+          method: "GET",
+          url: "https://example.com/driver.exe",
+          statusCode: null,
+          rangeHeader: null,
+          ifRangeHeader: null,
+          contentLength: null,
+          durationMs: "40",
+          retryCount: 0,
+          etag: null,
+          errorMessage: envelope,
+          createdAt: task.createdAt,
+          lastModified: null,
+        },
+      ],
+      nextCursor: null,
+    });
+    seedTasks([task]);
+    renderDetails(task.id);
+
+    await user.click(screen.getByRole("tab", { name: "taskDetails.diagnostics" }));
+    await waitFor(() => expect(screen.getAllByText("taskDiagnostics.resumeUnavailable")).toHaveLength(2));
+    for (const message of screen.getAllByText("taskDiagnostics.resumeUnavailable")) {
+      expect(message.tagName).toBe("P");
+    }
+    // The raw envelope only lives inside a collapsed disclosure.
+    const raw = screen.getAllByText(envelope);
+    expect(raw).toHaveLength(2);
+    for (const node of raw) expect(node.closest("details")).not.toBeNull();
+    // Past failures are not announced as live alerts when the tab opens.
+    expect(screen.queryAllByRole("alert")).toHaveLength(0);
+  });
+
   it("hides If-Range for non-HTTP request methods", async () => {
     const user = userEvent.setup();
     const task = makeTask("task-ftp-req", "file.bin", { protocol: "ftp", status: "paused" });

@@ -28,7 +28,7 @@
      selected row (L 0.52 measured 4.3:1 on the old 15% tint). */
   --status-warning: oklch(0.48 0.13 65);
   --status-danger: oklch(0.38 0.18 25);
-  --shadow-idle-ball: 0 0 8px oklch(0.12 0.01 255 / 0.15);
+  --shadow-idle-ball: 0 2px 8px oklch(0.12 0.01 255 / 0.18);
 
   /* Layered brand-tinted shadow scale.
      Each level = 1px inset hairline + accent-tinted glow + neutral drop.

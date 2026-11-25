@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -213,15 +213,21 @@ describe("TaskRow interaction semantics", () => {
     expect(onShowDetails).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps a single route to details: the row button, not a second copy in More", () => {
+  it("opens the row's context menu from More instead of a second, shorter list", () => {
     renderRow();
-    const detailsButtons = screen.getAllByRole("button", { name: "actions.showDetailsFor" });
+    const row = screen.getByRole("listitem");
+    const opened = vi.fn();
+    row.addEventListener("contextmenu", opened);
 
-    fireEvent.click(screen.getAllByRole("button", { name: "actions.moreFor" })[0]);
+    const more = screen.getAllByRole("button", { name: "actions.moreFor" })[0];
+    expect(more).toHaveAttribute("aria-haspopup", "menu");
+    fireEvent.click(more);
 
-    expect(screen.getByRole("button", { name: "actions.openFolder" })).toBeInTheDocument();
-    expect(screen.getAllByRole("button", { name: "actions.showDetailsFor" })).toHaveLength(detailsButtons.length);
-    expect(screen.queryByRole("button", { name: "contextmenu.task.showDetails" })).not.toBeInTheDocument();
+    // The event bubbles to the row's ContextMenu trigger (mocked out here), so
+    // More and right-click share one item set and one role="menu".
+    expect(opened).toHaveBeenCalledTimes(1);
+    expect(opened.mock.calls[0][0]).toMatchObject({ bubbles: true, cancelable: true });
+    expect(screen.queryByRole("button", { name: "actions.openFolder" })).not.toBeInTheDocument();
   });
 
   it("keeps the canonical details action visible in the row", () => {
@@ -305,9 +311,15 @@ describe("TaskRow status truth", () => {
       ],
     });
 
-    const bar = screen.getByRole("progressbar");
-    expect(bar).toHaveAttribute("data-chunk-bar");
-    expect(bar.children).toHaveLength(2);
+    // At rest the row shows one aggregate fill; the ranges are the alternate
+    // view globals.css swaps in on hover, focus or selection.
+    const wrapper = document.querySelector("[data-row-progress]");
+    expect(wrapper).not.toBeNull();
+    const aggregate = wrapper?.querySelector("[data-row-aggregate] [role='progressbar']");
+    expect(aggregate).toHaveAttribute("aria-valuenow", "40");
+    const bar = wrapper?.querySelector("[data-chunk-bar]");
+    expect(bar).toHaveAttribute("role", "progressbar");
+    expect(bar?.children).toHaveLength(2);
     expect(bar).toHaveAttribute("aria-valuenow", "40");
   });
 
@@ -320,7 +332,7 @@ describe("TaskRow status truth", () => {
       ],
     });
 
-    expect(screen.getByRole("progressbar")).toHaveAttribute(
+    expect(document.querySelector("[data-chunk-bar]")).toHaveAttribute(
       "aria-valuetext",
       expect.stringContaining("task.status.downloading"),
     );
@@ -340,7 +352,8 @@ describe("TaskRow diagnostic line", () => {
     ["paused", "task.diagnostic.pausedAt"],
     ["queued", "task.diagnostic.queuedWaiting"],
     ["waiting_network", "task.diagnostic.waitingNetwork"],
-    ["completed", "task.diagnostic.completedAt"],
+    // The fixture records no completion time, so the line states the outcome alone.
+    ["completed", "task.diagnostic.completed"],
   ] as const)("reports a fact other than the badge for a %s task", (status, expectedKey) => {
     renderRow({ task: { ...makeTask(), status, speedBps: 0 } });
 
@@ -350,10 +363,28 @@ describe("TaskRow diagnostic line", () => {
 
   it("prefers the checksum verdict over the completion time once a hash exists", () => {
     renderRow({
-      task: { ...makeTask(), status: "completed", speedBps: 0, hashStatus: "verified" },
+      task: {
+        ...makeTask(),
+        status: "completed",
+        speedBps: 0,
+        hashStatus: "verified",
+        completedAt: "2026-07-14T01:00:00.000Z",
+      },
     });
 
     expect(diagnosticLine()).toHaveTextContent("task.diagnostic.checksumVerified");
+  });
+
+  it("states when a download finished, and never prints a placeholder when no time was recorded", () => {
+    renderRow({
+      task: { ...makeTask(), status: "completed", speedBps: 0, completedAt: "2026-07-14T01:00:00.000Z" },
+    });
+    expect(diagnosticLine()).toHaveTextContent("task.diagnostic.completedAt");
+    cleanup();
+
+    renderRow({ task: { ...makeTask(), status: "completed", speedBps: 0, hashStatus: "verified", completedAt: null } });
+    expect(diagnosticLine()).toHaveTextContent("hash.status.verified");
+    expect(diagnosticLine()).not.toHaveTextContent("At");
   });
 
   it("hands an explicit error message to the recovery banner instead of the diagnostic line", () => {
@@ -467,10 +498,9 @@ describe("TaskRow recovery actions", () => {
     expect(screen.getByRole("button", { name: "recovery.restart" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "recovery.open_folder" })).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getAllByRole("button", { name: "actions.moreFor" })[0]);
-    fireEvent.click(screen.getByRole("button", { name: "actions.openFolder" }));
-
-    expect(onOpenFolder).toHaveBeenCalledWith(failed);
+    // Open folder lives in the row menu (More or right-click), not in the band.
+    expect(screen.getAllByRole("button", { name: "actions.moreFor" }).length).toBeGreaterThan(0);
+    expect(onOpenFolder).not.toHaveBeenCalled();
     expect(onResolveAttention).not.toHaveBeenCalled();
   });
 
@@ -613,7 +643,7 @@ describe("TaskRow terminal-row density", () => {
       task: { ...makeTask(), status: "completed", speedBps: 0, healthSummary: "task.status.completed" },
     });
 
-    expect(document.getElementById("task-task-1-diagnostic")).toHaveTextContent("task.diagnostic.completedAt");
+    expect(document.getElementById("task-task-1-diagnostic")).toHaveTextContent("task.diagnostic.completed");
   });
 
   // Regression: a `waiting_network` row (HLS live idle) showed no reason line
@@ -630,7 +660,13 @@ describe("TaskRow terminal-row density", () => {
 
   it("keeps the checksum verdict line on completed rows", () => {
     renderRow({
-      task: { ...makeTask(), status: "completed", speedBps: 0, hashStatus: "verified" },
+      task: {
+        ...makeTask(),
+        status: "completed",
+        speedBps: 0,
+        hashStatus: "verified",
+        hashVerifiedAt: "2026-07-14T01:05:00.000Z",
+      },
     });
 
     expect(document.getElementById("task-task-1-diagnostic")).toHaveTextContent("task.diagnostic.checksumVerified");

@@ -33,7 +33,9 @@ use tokio::{
 
 pub(crate) const TRAY_MENU_WINDOW_LABEL: &str = "tray-menu";
 const TRAY_MENU_WIDTH: f64 = 232.0;
-const TRAY_MENU_HEIGHT: f64 = 260.0;
+// Matches the rendered TrayMenu: status header, transfer controls, and the
+// speed-limit row. Keep in sync with src/components/shell/TrayMenu.tsx.
+const TRAY_MENU_HEIGHT: f64 = 380.0;
 const TRAY_MENU_SCREEN_MARGIN: f64 = 10.0;
 
 pub struct DownloadControl {

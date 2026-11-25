@@ -277,9 +277,11 @@ describe("RecoveryCenter", () => {
 
     renderList();
     expect(screen.getByText("recoveryCenter.playbook.title")).toBeInTheDocument();
-    // Each "Run" button is named with its action, so the two stay distinct.
-    const runButtons = screen.getAllByRole("button", { name: /^recoveryCenter\.playbook\.run \S/ });
-    expect(runButtons).toHaveLength(2);
+    // Each entry's button names its action instead of a generic "Run".
+    expect(screen.queryByText("recoveryCenter.playbook.run")).not.toBeInTheDocument();
+    const restart = screen.getByRole("button", { name: "recovery.restart" });
+    expect(restart).toHaveAccessibleDescription(/recoveryCenter\.playbook\.restart\.deletes/);
+    expect(screen.getByRole("button", { name: "recovery.check_url" })).toBeInTheDocument();
     // The restart entry documents the destructive consequence.
     expect(screen.getByText("recoveryCenter.playbook.restart.deletes")).toBeInTheDocument();
   });

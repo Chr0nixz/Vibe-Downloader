@@ -1136,6 +1136,9 @@ describe("NewDownloadDialog reusable configurations", () => {
       invalidCount: 0,
     });
     renderDialog();
+    // Presets live with the overrides they fill, under More download options.
+    expect(screen.queryByText("workflow.taskPreset")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "newDownload.advancedOptions" }));
     const details = screen.getByText("workflow.taskPreset").closest("details") as HTMLDetailsElement;
     await act(async () => {
       details.open = true;

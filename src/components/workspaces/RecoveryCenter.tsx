@@ -500,27 +500,22 @@ function RecoveryDetail({
                     key={entry.action}
                     className="rounded-lg border border-border-divider bg-surface-base/60 px-3 py-2.5"
                   >
-                    <div className="flex items-center gap-2">
-                      <span
-                        id={`recovery-playbook-${entry.action}`}
-                        className="min-w-0 flex-1 text-sm font-semibold text-text-primary"
-                      >
-                        {recoveryActionLabel(task, entry.action, t)}
-                      </span>
-                      {/* Every entry's button reads "Run"; naming it with its
-                          action keeps them distinct for a screen reader. */}
-                      <Button
-                        id={`recovery-playbook-run-${entry.action}`}
-                        aria-labelledby={`recovery-playbook-run-${entry.action} recovery-playbook-${entry.action}`}
-                        variant={entry.action === "restart" ? "danger" : "outline"}
-                        size="sm"
-                        className="h-7"
-                        onClick={() => onResolve(task, entry.action)}
-                      >
-                        {t("recoveryCenter.playbook.run")}
-                      </Button>
-                    </div>
-                    <dl className="mt-1.5 grid gap-x-6 gap-y-1 text-xs leading-4 text-text-muted sm:grid-cols-2">
+                    {/* The button is the entry's name: it says what it does
+                        ("Restart"), not a generic "Run", and its consequences
+                        below are read out with it. */}
+                    <Button
+                      aria-describedby={`recovery-playbook-${entry.action}-effects`}
+                      variant={entry.action === "restart" ? "danger" : "outline"}
+                      size="sm"
+                      className="h-7"
+                      onClick={() => onResolve(task, entry.action)}
+                    >
+                      {recoveryActionLabel(task, entry.action, t)}
+                    </Button>
+                    <dl
+                      id={`recovery-playbook-${entry.action}-effects`}
+                      className="mt-2 grid gap-x-6 gap-y-1 text-xs leading-4 text-text-muted sm:grid-cols-2"
+                    >
                       <div className="flex gap-1.5">
                         <dt className="shrink-0">{t("recoveryCenter.playbook.keepsLabel")}</dt>
                         <dd className="min-w-0 text-text-secondary">{t(entry.keepsKey)}</dd>

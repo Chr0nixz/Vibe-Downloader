@@ -1052,7 +1052,9 @@ function buildCommands({
     push({
       id: `density.${density}`,
       label: t(`taskList.density${density === "compact" ? "Compact" : "Comfortable"}`),
-      description: t("palette.descriptions.rowDensity"),
+      description: t(
+        density === "compact" ? "palette.descriptions.densityCompact" : "palette.descriptions.densityComfortable",
+      ),
       group: "views",
       icon,
       keywords: keyword("density", "compact", "comfortable", "row", "行高", "密度", "紧凑", "宽松"),

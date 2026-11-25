@@ -1235,59 +1235,6 @@ export function NewDownloadDialog({
               </button>
             </fieldset>
 
-            <WorkflowPicker
-              kind="task_preset"
-              disabled={submitting || batchCreating || batchPreviewing}
-              getData={() => {
-                const bytes = speedLimitBytesFromInput(speedAmount, speedUnit);
-                if (bytes === undefined) throw new Error("workflow_invalid");
-                return {
-                  kind: "task_preset",
-                  value: safePreset({
-                    saveDir,
-                    categoryKey: categoryKey.trim() || null,
-                    priority,
-                    taskSpeedLimitBps: bytes == null ? null : String(bytes),
-                    obeySchedule,
-                    proxyMode,
-                    proxyUrl: proxyMode === "custom" ? proxyUrl : null,
-                    proxyNoProxy: proxyMode === "custom" ? proxyNoProxy || null : null,
-                  }),
-                };
-              }}
-              onApply={(data) => {
-                if (data.kind !== "task_preset") return;
-                const preset = safePreset(data.value);
-                setSaveDir(preset.saveDir);
-                setCategoryKey(preset.categoryKey ?? "");
-                setPriority(preset.priority);
-                setObeySchedule(preset.obeySchedule);
-                const speed = speedLimitInputFromBytes(preset.taskSpeedLimitBps);
-                setSpeedAmount(speed.amount);
-                setSpeedUnit(speed.unit);
-                setProxyMode(preset.proxyMode);
-                setProxyUrl(preset.proxyUrl ?? "");
-                setProxyNoProxy(preset.proxyNoProxy ?? "");
-                setProxyUsername("");
-                setProxyPassword("");
-              }}
-            />
-
-            {mode === "single" ? (
-              <WorkflowPicker
-                kind="site_profile"
-                disabled={submitting || !siteOrigin(url)}
-                accepts={(entry) => entry.data.kind === "site_profile" && entry.data.value.origin === siteOrigin(url)}
-                getData={() => ({ kind: "site_profile", value: publicSiteProfile(url, requestProfile) })}
-                onApply={(data) => {
-                  if (data.kind === "site_profile") {
-                    setRequestProfile(applySiteProfile(url, requestProfile, data.value));
-                    setAdvancedOpen(true);
-                  }
-                }}
-              />
-            ) : null}
-
             {mode === "single" ? (
               <>
                 {/* URL input */}
@@ -1776,6 +1723,61 @@ export function NewDownloadDialog({
                     id="new-download-advanced-options"
                     className="flex flex-col gap-3 rounded-md border border-border-subtle bg-surface-root/30 p-3"
                   >
+                    {/* Presets and site profiles are expert shortcuts: they
+                        live with the overrides they fill in, so the dialog
+                        opens on the URL field instead of two pickers (and the
+                        site profile no longer sits above the URL it needs). */}
+                    <WorkflowPicker
+                      kind="task_preset"
+                      disabled={submitting || batchCreating || batchPreviewing}
+                      getData={() => {
+                        const bytes = speedLimitBytesFromInput(speedAmount, speedUnit);
+                        if (bytes === undefined) throw new Error("workflow_invalid");
+                        return {
+                          kind: "task_preset",
+                          value: safePreset({
+                            saveDir,
+                            categoryKey: categoryKey.trim() || null,
+                            priority,
+                            taskSpeedLimitBps: bytes == null ? null : String(bytes),
+                            obeySchedule,
+                            proxyMode,
+                            proxyUrl: proxyMode === "custom" ? proxyUrl : null,
+                            proxyNoProxy: proxyMode === "custom" ? proxyNoProxy || null : null,
+                          }),
+                        };
+                      }}
+                      onApply={(data) => {
+                        if (data.kind !== "task_preset") return;
+                        const preset = safePreset(data.value);
+                        setSaveDir(preset.saveDir);
+                        setCategoryKey(preset.categoryKey ?? "");
+                        setPriority(preset.priority);
+                        setObeySchedule(preset.obeySchedule);
+                        const speed = speedLimitInputFromBytes(preset.taskSpeedLimitBps);
+                        setSpeedAmount(speed.amount);
+                        setSpeedUnit(speed.unit);
+                        setProxyMode(preset.proxyMode);
+                        setProxyUrl(preset.proxyUrl ?? "");
+                        setProxyNoProxy(preset.proxyNoProxy ?? "");
+                        setProxyUsername("");
+                        setProxyPassword("");
+                      }}
+                    />
+                    <WorkflowPicker
+                      kind="site_profile"
+                      disabled={submitting || !siteOrigin(url)}
+                      accepts={(entry) =>
+                        entry.data.kind === "site_profile" && entry.data.value.origin === siteOrigin(url)
+                      }
+                      getData={() => ({ kind: "site_profile", value: publicSiteProfile(url, requestProfile) })}
+                      onApply={(data) => {
+                        if (data.kind === "site_profile") {
+                          setRequestProfile(applySiteProfile(url, requestProfile, data.value));
+                          setAdvancedOpen(true);
+                        }
+                      }}
+                    />
                     {/* Credentials sit behind the Advanced gate like every other
                     override: most URLs are public, and probe failures that need
                     auth surface the denied hint above. The underlying state is
@@ -2083,6 +2085,43 @@ export function NewDownloadDialog({
                     id="new-download-batch-options"
                     className="flex flex-col gap-3 rounded-md border border-border-subtle bg-surface-root/30 p-3"
                   >
+                    <WorkflowPicker
+                      kind="task_preset"
+                      disabled={submitting || batchCreating || batchPreviewing}
+                      getData={() => {
+                        const bytes = speedLimitBytesFromInput(speedAmount, speedUnit);
+                        if (bytes === undefined) throw new Error("workflow_invalid");
+                        return {
+                          kind: "task_preset",
+                          value: safePreset({
+                            saveDir,
+                            categoryKey: categoryKey.trim() || null,
+                            priority,
+                            taskSpeedLimitBps: bytes == null ? null : String(bytes),
+                            obeySchedule,
+                            proxyMode,
+                            proxyUrl: proxyMode === "custom" ? proxyUrl : null,
+                            proxyNoProxy: proxyMode === "custom" ? proxyNoProxy || null : null,
+                          }),
+                        };
+                      }}
+                      onApply={(data) => {
+                        if (data.kind !== "task_preset") return;
+                        const preset = safePreset(data.value);
+                        setSaveDir(preset.saveDir);
+                        setCategoryKey(preset.categoryKey ?? "");
+                        setPriority(preset.priority);
+                        setObeySchedule(preset.obeySchedule);
+                        const speed = speedLimitInputFromBytes(preset.taskSpeedLimitBps);
+                        setSpeedAmount(speed.amount);
+                        setSpeedUnit(speed.unit);
+                        setProxyMode(preset.proxyMode);
+                        setProxyUrl(preset.proxyUrl ?? "");
+                        setProxyNoProxy(preset.proxyNoProxy ?? "");
+                        setProxyUsername("");
+                        setProxyPassword("");
+                      }}
+                    />
                     <label
                       htmlFor="new-download-use-credentials-batch"
                       className="flex cursor-pointer items-start gap-2"

@@ -6,7 +6,6 @@ import {
   ChevronsDown,
   ChevronsUp,
   CircleGauge,
-  Clock3,
   ExternalLink,
   ListOrdered,
   Pause,
@@ -579,23 +578,10 @@ function SchedulerDetails({
         </div>
         {snapshot ? (
           <div className="mt-2 space-y-3">
-            <SchedulerValue
-              icon={CircleGauge}
-              label={t("queueCenter.taskSlots")}
-              value={`${snapshot.activeTaskCount}/${snapshot.maxActiveTasks}`}
-            />
-            <SchedulerValue
-              icon={Clock3}
-              label={t("queueCenter.schedule")}
-              value={
-                !snapshot.scheduleWindowEnabled
-                  ? t("queueCenter.scheduleOff")
-                  : snapshot.scheduleWindowActive
-                    ? t("queueCenter.scheduleOpen")
-                    : t("queueCenter.scheduleClosed")
-              }
-            />
-            <div className="border-t border-border-divider pt-3">
+            {/* Simultaneous downloads and the download window are already in
+                the capacity strip above the list; this panel only adds what the
+                strip cannot show, the per-host connection budget. */}
+            <div>
               <div className="mb-2 flex items-center gap-2 text-xs font-medium text-text-secondary">
                 <Server className="h-3.5 w-3.5" aria-hidden />
                 {t("queueCenter.hostConnections")}
@@ -626,24 +612,6 @@ function SchedulerDetails({
           </div>
         ) : null}
       </section>
-    </div>
-  );
-}
-
-function SchedulerValue({
-  icon: Icon,
-  label,
-  value,
-}: {
-  icon: React.ComponentType<{ className?: string }>;
-  label: string;
-  value: string;
-}) {
-  return (
-    <div className="flex items-center gap-2">
-      <Icon className="h-3.5 w-3.5 text-accent-primary" />
-      <span className="min-w-0 flex-1 truncate text-xs text-text-muted">{label}</span>
-      <span className="font-mono text-sm font-semibold text-text-primary">{value}</span>
     </div>
   );
 }

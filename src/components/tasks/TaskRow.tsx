@@ -5,7 +5,6 @@ import {
   Check,
   CircleX,
   Clock,
-  Copy,
   File,
   FileArchive,
   FileAudio,
@@ -16,7 +15,6 @@ import {
   FileStack,
   FileText,
   FileVideo,
-  FolderOpen,
   MoreHorizontal,
   PanelRight,
   Pause,
@@ -25,7 +23,6 @@ import {
   ShieldAlert,
   ShieldCheck,
   Square,
-  Trash2,
 } from "lucide-react";
 import { motion } from "motion/react";
 import {
@@ -508,14 +505,20 @@ export const TaskRow = memo(function TaskRow({
       case "waiting_network":
         return t("task.diagnostic.waitingNetwork");
       case "completed": {
-        const completedTime = task.completedAt
-          ? formatClockTime(task.completedAt)
-          : t("task.diagnostic.timeUnavailable");
+        // Without a recorded time the line says what happened and stops,
+        // instead of "Finished at time unavailable".
+        const completedTime = task.completedAt ? formatClockTime(task.completedAt) : "";
         const hashTime = task.hashVerifiedAt ? formatClockTime(task.hashVerifiedAt) : completedTime;
-        if (task.hashStatus === "verified") return t("task.diagnostic.checksumVerified", { time: hashTime });
-        if (task.hashStatus === "failed") return t("task.diagnostic.checksumFailed", { time: hashTime });
-        if (task.hashStatus === "pending") return t("task.diagnostic.checksumPending", { time: hashTime });
-        return t("task.diagnostic.completedAt", { time: completedTime });
+        const hashState = task.hashStatus;
+        if (hashState === "verified" || hashState === "failed" || hashState === "pending") {
+          if (!hashTime) return t(`hash.status.${hashState}`);
+          if (hashState === "verified") return t("task.diagnostic.checksumVerified", { time: hashTime });
+          if (hashState === "failed") return t("task.diagnostic.checksumFailed", { time: hashTime });
+          return t("task.diagnostic.checksumPending", { time: hashTime });
+        }
+        return completedTime
+          ? t("task.diagnostic.completedAt", { time: completedTime })
+          : t("task.diagnostic.completed");
       }
       case "failed":
       case "needs_attention":
@@ -866,10 +869,7 @@ export const TaskRow = memo(function TaskRow({
             onRetry={onRetry}
             onFinishLiveRecording={onFinishLiveRecording}
             onOpenFile={onOpenFile}
-            onOpenFolder={onOpenFolder}
             onShowDetails={onShowDetails}
-            onDelete={onDelete}
-            onCopyUrl={onCopyUrl}
             compact={compact}
             tabIndex={controlTabIndex}
             // Compact parks the actions beside the two meta lines (spanning both
@@ -893,10 +893,7 @@ export const TaskRow = memo(function TaskRow({
           onRetry={onRetry}
           onFinishLiveRecording={onFinishLiveRecording}
           onOpenFile={onOpenFile}
-          onOpenFolder={onOpenFolder}
           onShowDetails={onShowDetails}
-          onDelete={onDelete}
-          onCopyUrl={onCopyUrl}
           compact={compact}
           tabIndex={controlTabIndex}
           className={cn("flex md:hidden", compact && "sm:col-start-2 sm:row-start-1 sm:self-center")}
@@ -928,10 +925,14 @@ const CHUNK_FILL: Record<ChunkTone, string> = {
 };
 
 /**
- * The row's progress: the byte ranges the engine is filling when the list's
- * segment poll has them, one fill otherwise. The ranges are the product's
- * signature evidence (parallel connections, where each is writing), so they
- * live in the scan path instead of three tabs deep in the details panel.
+ * The row's progress. At rest every row shows one aggregate fill, because the
+ * list is scanned by comparing bar lengths and a set of separated ranges does
+ * not read as "how far along". The byte ranges the engine is filling (the
+ * product's parallel-connection evidence) replace that fill on the row being
+ * looked at: hovered, focused or selected, the same rule the sheen follows.
+ * The swap is pure CSS (globals.css, `[data-row-progress]`), so pointer moves
+ * never re-render the virtualized list, and `display: none` keeps exactly one
+ * progressbar in the accessibility tree at a time.
  */
 const RowProgress = memo(function RowProgress({
   task,
@@ -961,31 +962,33 @@ const RowProgress = memo(function RowProgress({
   // retrying or finishing one keeps a still fill so the sheen never lies.
   const live = task.status === "downloading" && task.speedBps > 0 && progress < 1;
 
-  if (!cells || !segments) {
-    return (
-      <ProgressBar
-        value={progress}
-        label={label}
-        active={isActive}
-        smooth
-        live={live}
-        tone={retrying ? "warning" : "primary"}
-        size={compact ? "compact" : "default"}
-        className={flash ? "completion-flash-progress" : undefined}
-      />
-    );
-  }
+  const aggregate = (
+    <ProgressBar
+      value={progress}
+      label={label}
+      active={isActive}
+      smooth
+      live={live}
+      tone={retrying ? "warning" : "primary"}
+      size={compact ? "compact" : "default"}
+      className={flash ? "completion-flash-progress" : undefined}
+    />
+  );
+  if (!cells || !segments) return aggregate;
   const percent = Math.round(progress * 100);
   return (
-    <RowChunkBar
-      cells={cells}
-      label={label}
-      percent={percent}
-      summary={chunkSummaryForStatus(segments, task.status, t)}
-      retrying={retrying}
-      live={live}
-      compact={compact}
-    />
+    <div data-row-progress>
+      <div data-row-aggregate>{aggregate}</div>
+      <RowChunkBar
+        cells={cells}
+        label={label}
+        percent={percent}
+        summary={chunkSummaryForStatus(segments, task.status, t)}
+        retrying={retrying}
+        live={live}
+        compact={compact}
+      />
+    </div>
   );
 });
 
@@ -1231,10 +1234,7 @@ function RowActions({
   onRetry,
   onFinishLiveRecording,
   onOpenFile,
-  onOpenFolder,
   onShowDetails,
-  onDelete,
-  onCopyUrl,
   compact,
   tabIndex,
   className,
@@ -1244,10 +1244,7 @@ function RowActions({
   onRetry: (task: Task) => void;
   onFinishLiveRecording: (task: Task) => void;
   onOpenFile: (task: Task) => void;
-  onOpenFolder: (task: Task) => void;
   onShowDetails?: (task: Task) => void;
-  onDelete: (task: Task) => void;
-  onCopyUrl?: (task: Task) => void;
   compact: boolean;
   tabIndex?: number;
   className?: string;
@@ -1342,76 +1339,40 @@ function RowActions({
           <File className="h-4 w-4" />
         </ActionButton>
       ) : null}
-      <Popover modal={false}>
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <PopoverTrigger asChild>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                aria-label={t("actions.moreFor", { name: task.fileName })}
-                title={t("taskList.more")}
-                tabIndex={tabIndex}
-                data-row-icon-button
-                onClick={(event) => event.stopPropagation()}
-              >
-                <MoreHorizontal className="h-4 w-4" aria-hidden />
-              </Button>
-            </PopoverTrigger>
-          </TooltipTrigger>
-          <TooltipContent>{t("taskList.more")}</TooltipContent>
-        </Tooltip>
-        <PopoverContent align="end" className="w-44 p-1" onClick={(event) => event.stopPropagation()}>
-          <PopoverClose asChild>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="h-9 w-full justify-start gap-2 px-2 text-sm"
-              onClick={(event) => {
-                event.stopPropagation();
-                onOpenFolder(task);
-              }}
-            >
-              <FolderOpen className="h-4 w-4" aria-hidden />
-              {t("actions.openFolder")}
-            </Button>
-          </PopoverClose>
-          {onCopyUrl ? (
-            <PopoverClose asChild>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                className="h-9 w-full justify-start gap-2 px-2 text-sm"
-                onClick={(event) => {
-                  event.stopPropagation();
-                  onCopyUrl(task);
-                }}
-              >
-                <Copy className="h-4 w-4" aria-hidden />
-                {t("contextmenu.task.copyUrl")}
-              </Button>
-            </PopoverClose>
-          ) : null}
-          <PopoverClose asChild>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="h-9 w-full justify-start gap-2 px-2 text-sm text-status-danger hover:bg-status-danger/10 hover:text-status-danger"
-              onClick={(event) => {
-                event.stopPropagation();
-                onDelete(task);
-              }}
-            >
-              <Trash2 className="h-4 w-4" aria-hidden />
-              {t("deleteDialog.confirm")}
-            </Button>
-          </PopoverClose>
-        </PopoverContent>
-      </Popover>
+      {/* "More" opens this row's context menu rather than a second, shorter
+          list: the button and right-click share one item set and one
+          role="menu" with arrow keys and typeahead. The synthetic event
+          bubbles to the row's ContextMenu trigger, the same path Shift+F10
+          and the Menu key take. */}
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            aria-label={t("actions.moreFor", { name: task.fileName })}
+            aria-haspopup="menu"
+            title={t("taskList.more")}
+            tabIndex={tabIndex}
+            data-row-icon-button
+            onClick={(event) => {
+              event.stopPropagation();
+              const rect = event.currentTarget.getBoundingClientRect();
+              event.currentTarget.dispatchEvent(
+                new MouseEvent("contextmenu", {
+                  bubbles: true,
+                  cancelable: true,
+                  clientX: rect.right,
+                  clientY: rect.bottom,
+                }),
+              );
+            }}
+          >
+            <MoreHorizontal className="h-4 w-4" aria-hidden />
+          </Button>
+        </TooltipTrigger>
+        <TooltipContent>{t("taskList.more")}</TooltipContent>
+      </Tooltip>
     </div>
   );
 }
@@ -1522,7 +1483,8 @@ const InlineRecovery = memo(function InlineRecovery({
       <div className={cn("flex min-w-[12rem] flex-1", compact ? "flex-wrap items-baseline gap-x-2" : "flex-col")}>
         <p
           className={cn(
-            "text-xs leading-5 [overflow-wrap:anywhere]",
+            // `text-pretty` keeps a lone word ("started.") off the last line.
+            "text-pretty text-xs leading-5 [overflow-wrap:anywhere]",
             compact ? "line-clamp-2 min-w-0 flex-1 basis-40" : "line-clamp-3",
           )}
           title={cause ? `${message} · ${cause}` : message}
@@ -1545,7 +1507,7 @@ const InlineRecovery = memo(function InlineRecovery({
           </p>
         ) : null}
         {restartConsequence && !compact ? (
-          <p className="line-clamp-2 text-xs leading-5 text-text-primary" title={restartConsequence}>
+          <p className="line-clamp-2 text-pretty text-xs leading-5 text-text-primary" title={restartConsequence}>
             {restartConsequence}
           </p>
         ) : null}

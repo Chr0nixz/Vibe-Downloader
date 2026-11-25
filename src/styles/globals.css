@@ -242,6 +242,22 @@
   display: none;
 }
 
+/* Row progress: one aggregate fill at rest so bar lengths compare down the
+   list; the per-connection byte ranges take its place on the row being looked
+   at (same rule as the sheen). Exactly one of the two is ever displayed, so
+   assistive tech only meets one progressbar per row. */
+[data-row-progress] > [data-chunk-bar] {
+  display: none;
+}
+
+[data-task-row]:is(:hover, :focus-within, [aria-current="true"]) [data-row-progress] > [data-chunk-bar] {
+  display: block;
+}
+
+[data-task-row]:is(:hover, :focus-within, [aria-current="true"]) [data-row-progress] > [data-row-aggregate] {
+  display: none;
+}
+
 /* Status-bar live marker: a soft ring expands from the dot three times when
    transfers start, then the dot holds still; it is absent when idle. */
 @keyframes live-ping {
@@ -350,10 +366,6 @@
   }
 
   .skeleton-shimmer {
-    animation: none;
-  }
-
-  .floating-ball-glow {
     animation: none;
   }
 
@@ -486,15 +498,6 @@
   filter: brightness(1.35) saturate(1.2);
 }
 
-/* Active state — steady accent glow (no animation, single-layer) */
-.floating-ball-glow {
-  box-shadow: 0 0 14px color-mix(in oklch, var(--accent-primary) 22%, transparent);
-}
-
-.dark .floating-ball-glow {
-  box-shadow: 0 0 16px color-mix(in oklch, var(--accent-primary) 28%, transparent);
-}
-
 /* Reduced motion overrides for floating ball effects */
 @media (prefers-reduced-motion: reduce) {
   .floating-bar-left,
@@ -510,22 +513,16 @@
   background: color-mix(in oklch, var(--surface-base) 82%, transparent);
   backdrop-filter: blur(12px);
   border-radius: 9999px;
+  /* Neutral lift, not an accent halo: the bar's color budget is reserved
+     for progress and for the needs-you count. */
   box-shadow:
     inset 0 0 0 1px color-mix(in oklch, var(--border-subtle) 50%, transparent),
-    0 0 10px color-mix(in oklch, var(--accent-primary) 10%, transparent),
-    0 0 3px color-mix(in oklch, var(--accent-energy) 5%, transparent);
+    var(--shadow-idle-ball);
   transition: transform 250ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 .dark .floating-bar {
   background: color-mix(in oklch, var(--surface-base) 82%, transparent);
-}
-
-.floating-bar:hover {
-  box-shadow:
-    inset 0 0 0 1px color-mix(in oklch, var(--border-subtle) 50%, transparent),
-    0 0 14px color-mix(in oklch, var(--accent-primary) 20%, transparent),
-    0 0 5px color-mix(in oklch, var(--accent-energy) 10%, transparent);
 }
 
 @keyframes detail-enter {

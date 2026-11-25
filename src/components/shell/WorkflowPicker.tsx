@@ -1,3 +1,4 @@
+import { ChevronDown } from "lucide-react";
 import { useEffect, useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
@@ -81,8 +82,14 @@ export function WorkflowPicker({
     }
   }
   return (
-    <details className="min-w-0 text-xs" onToggle={(event) => setExpanded(event.currentTarget.open)}>
-      <summary className="min-h-8 cursor-pointer rounded py-1.5 font-medium text-text-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-primary">
+    <details className="group min-w-0 text-xs" onToggle={(event) => setExpanded(event.currentTarget.open)}>
+      {/* The browser's ▸ marker is swapped for the chevron every other
+          disclosure in the dialogs uses, so all of them read as one control. */}
+      <summary className="flex min-h-8 cursor-pointer list-none items-center gap-1.5 rounded py-1.5 font-medium text-text-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-primary [&::-webkit-details-marker]:hidden">
+        <ChevronDown
+          className="h-3.5 w-3.5 shrink-0 -rotate-90 transition-transform duration-200 group-open:rotate-0"
+          aria-hidden
+        />
         {t(TITLE[kind])}
       </summary>
       {expanded ? (

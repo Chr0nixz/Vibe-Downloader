@@ -1,7 +1,12 @@
+import { CircleX, TriangleAlert } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import { type FloatingLiveMemory, shouldAnnounceFloatingStatus } from "@/components/shell/floating-live-status";
+import {
+  type FloatingLiveMemory,
+  floatingAttentionTone,
+  shouldAnnounceFloatingStatus,
+} from "@/components/shell/floating-live-status";
 import { useTaskEvents } from "@/hooks/use-task-events";
 import { createLogger } from "@/lib/logger";
 import {
@@ -135,19 +140,26 @@ export function FloatingStatusWindow() {
   }, [idle, stats.totalSpeed]);
 
   const compact = speedText.length > 6;
+  // The ball is the one surface left on screen for hours while the window
+  // sits in the tray, so it must never look calm while a task waits on the
+  // user. "Needs you" is the sidebar's own term: failed plus needs-a-decision.
+  const needsYou = stats.failed + stats.attention;
+  const attentionTone = floatingAttentionTone(stats.failed, stats.attention);
+  const needsYouText = needsYou > 0 ? t("floatingStatus.needsYou", { count: needsYou }) : "";
+  const progressText = idle
+    ? t("floatingStatus.idle")
+    : t("floatingStatus.progressStatus", { percent: Math.round(percent), speed: speedText });
+  const statusText = needsYouText ? `${progressText} · ${needsYouText}` : progressText;
+  const hoverText = idle ? t("floatingStatus.idle") : `${speedText} · ${Math.round(percent)}%`;
   const [liveStatus, setLiveStatus] = useState("");
   const liveMemoryRef = useRef<FloatingLiveMemory | null>(null);
 
   useEffect(() => {
-    const result = shouldAnnounceFloatingStatus(idle, percent, Date.now(), liveMemoryRef.current);
+    const result = shouldAnnounceFloatingStatus(idle, percent, Date.now(), liveMemoryRef.current, needsYou);
     liveMemoryRef.current = result.next;
     if (!result.announce) return;
-    setLiveStatus(
-      idle
-        ? t("floatingStatus.idle")
-        : t("floatingStatus.progressStatus", { percent: Math.round(percent), speed: speedText }),
-    );
-  }, [idle, percent, speedText, t]);
+    setLiveStatus(statusText);
+  }, [idle, percent, needsYou, statusText]);
 
   // ── Edge snapping ──
   // Mirror dockedEdge in a ref so the `onMoved` listener can read the latest
@@ -252,7 +264,7 @@ export function FloatingStatusWindow() {
     return (
       <main
         className={cn(
-          "floating-bar group relative flex h-full w-full select-none items-center justify-center overflow-visible",
+          "floating-bar group relative flex h-full w-full select-none flex-col items-center justify-center overflow-visible py-1",
           dockedEdge === "left" ? "floating-bar-left" : "floating-bar-right",
         )}
         onMouseDown={handleDrag}
@@ -270,8 +282,25 @@ export function FloatingStatusWindow() {
             dockedEdge === "left" ? "left-full ml-2" : "right-full mr-2",
           )}
         >
-          {idle ? t("floatingStatus.idle") : `${speedText} · ${Math.round(percent)}%`}
+          {needsYouText ? `${hoverText} · ${needsYouText}` : hoverText}
         </div>
+
+        {/* Needs-you count above the track: the docked bar is too narrow for
+            words, so the count and its status outline carry the signal and
+            the progressbar's value text names it for assistive tech. */}
+        {attentionTone ? (
+          <span
+            aria-hidden
+            className={cn(
+              "relative z-[1] mb-1 grid h-4 min-w-4 place-items-center rounded-full bg-surface-overlay px-0.5 font-mono text-[9px] font-semibold leading-none tabular-nums ring-[1.5px]",
+              attentionTone === "danger"
+                ? "text-status-danger ring-status-danger"
+                : "text-status-warning ring-status-warning",
+            )}
+          >
+            {needsYou > 99 ? "99+" : needsYou}
+          </span>
+        ) : null}
 
         {/* Vertical progress track */}
         <div
@@ -284,12 +313,8 @@ export function FloatingStatusWindow() {
           aria-valuemin={0}
           aria-valuemax={100}
           aria-valuenow={Math.round(percent)}
-          aria-valuetext={
-            idle
-              ? t("floatingStatus.idle")
-              : t("floatingStatus.progressStatus", { percent: Math.round(percent), speed: speedText })
-          }
-          className="relative h-[calc(100%-8px)] w-2.5 overflow-hidden rounded-full"
+          aria-valuetext={statusText}
+          className="relative min-h-0 w-2.5 flex-1 overflow-hidden rounded-full"
         >
           <div className="absolute inset-0 rounded-full bg-surface-track" />
           {!idle && percent > 0 && (
@@ -301,7 +326,6 @@ export function FloatingStatusWindow() {
                 // Three-hue accent gradient — the product's visual signature.
                 // energy (cool) at the base → primary mid → peak (warm) at top.
                 background: "var(--accent-gradient-vertical)",
-                boxShadow: "0 0 10px color-mix(in oklch, var(--accent-primary) 55%, transparent)",
               }}
             />
           )}
@@ -323,7 +347,7 @@ export function FloatingStatusWindow() {
       </span>
       {/* Tooltip */}
       <div className="pointer-events-none absolute -top-9 left-1/2 z-10 -translate-x-1/2 whitespace-nowrap rounded-md bg-surface-overlay px-2.5 py-1 text-[0.65rem] leading-4 text-text-secondary opacity-0 shadow-lg ring-1 ring-border-container transition-opacity duration-200 group-hover:opacity-100">
-        {idle ? t("floatingStatus.idle") : `${speedText} · ${Math.round(percent)}%`}
+        {needsYouText ? `${hoverText} · ${needsYouText}` : hoverText}
       </div>
 
       {/* Ball */}
@@ -337,29 +361,24 @@ export function FloatingStatusWindow() {
         aria-valuemin={0}
         aria-valuemax={100}
         aria-valuenow={Math.round(percent)}
-        aria-valuetext={
-          idle
-            ? t("floatingStatus.idle")
-            : t("floatingStatus.progressStatus", { percent: Math.round(percent), speed: speedText })
-        }
+        aria-valuetext={statusText}
         className={cn(
-          "floating-ball relative grid h-16 w-16 place-items-center rounded-full",
-          idle
-            ? "bg-surface-overlay shadow-[var(--shadow-idle-ball)] ring-1 ring-border-container"
-            : "bg-surface-overlay ring-1 ring-accent-primary/25 floating-ball-glow",
+          "floating-ball relative grid h-16 w-16 place-items-center rounded-full bg-surface-overlay shadow-[var(--shadow-idle-ball)]",
+          // A waiting task changes the outline's weight as well as its hue, so
+          // the state does not rest on color alone.
+          attentionTone === "danger"
+            ? "ring-2 ring-status-danger"
+            : attentionTone === "warning"
+              ? "ring-2 ring-status-warning"
+              : idle
+                ? "ring-1 ring-border-container"
+                : "ring-1 ring-accent-primary/25",
         )}
       >
         {/* SVG progress ring */}
         {/* biome-ignore lint/a11y/noSvgWithoutTitle: The ring is decorative; the adjacent speed and percentage text expose the same state. */}
         <svg viewBox="0 0 64 64" className="floating-ring absolute inset-0 h-full w-full -rotate-90" aria-hidden>
           <defs>
-            <filter id="glow-dot-filter">
-              <feGaussianBlur stdDeviation="2.5" result="blur" />
-              <feMerge>
-                <feMergeNode in="blur" />
-                <feMergeNode in="SourceGraphic" />
-              </feMerge>
-            </filter>
             {/* Three-hue accent gradient for the ring stroke.
                 Vertical in object space: peak (warm) at top → primary mid → energy (cool) at bottom.
                 The -rotate-90 on the svg maps this to a left→right sweep on screen,
@@ -398,7 +417,6 @@ export function FloatingStatusWindow() {
                 cy={32 + RING_R * Math.sin((percent / 100) * Math.PI * 2)}
                 r="2"
                 fill="var(--accent-energy)"
-                filter="url(#glow-dot-filter)"
               />
             </>
           )}
@@ -406,7 +424,16 @@ export function FloatingStatusWindow() {
 
         {/* Content */}
         <div className="relative flex flex-col items-center gap-px">
-          {idle ? (
+          {idle && attentionTone ? (
+            <>
+              {attentionTone === "danger" ? (
+                <CircleX className="h-4 w-4 text-status-danger" aria-hidden />
+              ) : (
+                <TriangleAlert className="h-4 w-4 text-status-warning" aria-hidden />
+              )}
+              <NeedsYouLine tone={attentionTone} text={needsYouText} />
+            </>
+          ) : idle ? (
             <img
               src="/logo-48.png"
               alt=""
@@ -425,11 +452,28 @@ export function FloatingStatusWindow() {
               >
                 {speedText}
               </span>
-              <span className="text-[9px] leading-none text-text-muted">{Math.round(percent)}%</span>
+              {attentionTone ? (
+                <NeedsYouLine tone={attentionTone} text={needsYouText} />
+              ) : (
+                <span className="text-[9px] leading-none text-text-muted">{Math.round(percent)}%</span>
+              )}
             </>
           )}
         </div>
       </div>
     </main>
+  );
+}
+
+function NeedsYouLine({ tone, text }: { tone: "danger" | "warning"; text: string }) {
+  return (
+    <span
+      className={cn(
+        "max-w-[3.25rem] truncate text-[9px] font-medium leading-tight",
+        tone === "danger" ? "text-status-danger" : "text-status-warning",
+      )}
+    >
+      {text}
+    </span>
   );
 }
